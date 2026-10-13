@@ -582,17 +582,19 @@ instruction tokens. Harness tools (`read`, `edit`, `shell`, `skill`,
 
 In `session.hook("context")` the plugin:
 
-1. reads the skills and namespaces from the Code Mode system part;
-2. asks Jev, once per user prompt, which of them the task needs (one
-   relevance question each, in parallel batches bounded by
-   `privacy.maxStateChars`);
+1. reads the skills, tool namespaces, and `<mcp_instructions>` server blocks
+   from the Code Mode system part;
+2. asks Jev, once per user prompt, which of them may be relevant to the task
+   (one independent relevance question each, in parallel batches bounded by
+   `privacy.maxStateChars`, so multiple skills and namespaces can be selected
+   together for the model to choose from);
 3. rewrites that part for the outgoing request only.
 
 What Jev does not select stays reachable:
 
-- a hidden namespace is left out entirely, and the catalog switches to the
-  host's own "partial" wording, so the model can still find its tools with
-  `search(...)` inside `execute`;
+- a hidden namespace (and its `<mcp_instructions><server>` block) is left out,
+  and the catalog switches to the host's own "partial" wording, so the model
+  can still find its tools with `search(...)` inside `execute`;
 - hidden skills collapse into one line of IDs, which the skill tool still
   loads.
 

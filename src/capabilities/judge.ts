@@ -64,7 +64,7 @@ async function judgeBatch(
         summary: truncate(candidate.summary, MAX_SUMMARY_CHARS),
       })),
       instruction:
-        "Judge relevance only; do not solve the task. A candidate is needed when the task plausibly uses it while being carried out. Generic engineering work needs no specialized skill.",
+        "Judge relevance only; do not solve the task. Evaluate each candidate independently: multiple skills and tool namespaces may be relevant at once, and every plausible candidate should be kept so the coding agent can decide which to use. Generic engineering work needs no specialized skill.",
     },
     questions,
   )
@@ -75,9 +75,9 @@ async function judgeBatch(
 
 function questionFor(candidate: CapabilityCandidate): string {
   if (candidate.kind === "skill") {
-    return `Will the coding agent need the "${candidate.name}" skill to carry out this task?`
+    return `Could the "${candidate.name}" skill be relevant for the coding agent to consider while carrying out this task?`
   }
-  return `Will the coding agent need tools from the "${candidate.name}" tool namespace to carry out this task?`
+  return `Could tools from the "${candidate.name}" tool namespace be relevant for the coding agent to consider while carrying out this task?`
 }
 
 function batchByBudget(

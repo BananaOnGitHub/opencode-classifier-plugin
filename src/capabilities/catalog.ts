@@ -17,6 +17,8 @@ export interface CodeModeNamespace {
   readonly description: string | undefined
   /** Header line plus every tool listing under it, verbatim. */
   readonly block: string
+  /** Optional `<server name="...">` instructions text for this namespace. */
+  readonly instructions?: string | undefined
 }
 
 /** One entry of `<available_skills>`. */
@@ -41,10 +43,13 @@ export interface CapabilitySelection {
 
 const CODE_MODE_HEADING = "# Code Mode"
 const TOOLS_HEADING = "## Available tools\n\n"
+const MCP_INSTRUCTIONS_OPEN = "<mcp_instructions>\n"
+const MCP_INSTRUCTIONS_CLOSE = "</mcp_instructions>"
 const SKILLS_OPEN = "<available_skills>\n"
 const SKILLS_CLOSE = "</available_skills>"
 const NO_NAMESPACES_LISTED = "No tool namespaces are listed for this task."
 const NAMESPACE_HEADER = /^- (\S+) \((\d+) tools?(?:, [^)]*)?\)(?: \/\/ (.*))?$/
+const MCP_SERVER_BLOCK = /  <server name="([^"]*)">\n([\s\S]*?)  <\/server>\n/g
 const SKILL_BLOCK = /  <skill>\n[\s\S]*?<\/skill>\n/g
 
 /** Host wording for a complete catalog, and its partial counterpart. */
@@ -74,23 +79,26 @@ export function isCodeModePart(text: string): boolean {
  * @returns Namespaces in catalog order and skills in listing order.
  */
 export function readCapabilityCatalog(text: string): CapabilityCatalog {
+  const instructions = readMcpInstructions(mcpInstructionsSectionOf(text)?.body ?? "")
   return {
-    namespaces: readNamespaces(toolsSectionOf(text)?.body ?? ""),
+    namespaces: readNamespaces(toolsSectionOf(text)?.body ?? "", instructions),
     skills: readSkills(skillsSectionOf(text)?.body ?? ""),
   }
 }
 
 /**
  * Rewrite a Code Mode part so only the selected namespaces and skills are
- * described. Everything outside the tool catalog and the skills list is kept
- * verbatim.
+ * described. Everything outside the tool catalog, MCP server instructions, and
+ * the skills list is kept verbatim.
  *
  * @param text Code Mode system part text.
  * @param selection Skill IDs and namespace names to keep described.
  * @returns The narrowed text, or the input unchanged when nothing is hidden.
  */
 export function narrowCapabilityCatalog(text: string, selection: CapabilitySelection): string {
-  return narrowSkills(narrowNamespaces(text, selection.namespaces), selection.skills)
+  const withNamespaces = narrowNamespaces(text, selection.namespaces)
+  const withMcpInstructions = narrowMcpInstructions(withNamespaces, selection.namespaces)
+  return narrowSkills(withMcpInstructions, selection.skills)
 }
 
 interface Section {
@@ -99,12 +107,27 @@ interface Section {
   readonly body: string
 }
 
+interface McpServerEntry {
+  readonly name: string
+  readonly instructions: string
+  readonly block: string
+}
+
 function toolsSectionOf(text: string): Section | undefined {
   const heading = text.indexOf(TOOLS_HEADING)
   if (heading < 0) return undefined
   const start = heading + TOOLS_HEADING.length
   const blank = text.indexOf("\n\n", start)
   const end = blank < 0 ? text.length : blank
+  return { start, end, body: text.slice(start, end) }
+}
+
+function mcpInstructionsSectionOf(text: string): Section | undefined {
+  const open = text.indexOf(MCP_INSTRUCTIONS_OPEN)
+  if (open < 0) return undefined
+  const start = open + MCP_INSTRUCTIONS_OPEN.length
+  const end = text.indexOf(MCP_INSTRUCTIONS_CLOSE, start)
+  if (end < 0) return undefined
   return { start, end, body: text.slice(start, end) }
 }
 
@@ -117,16 +140,18 @@ function skillsSectionOf(text: string): Section | undefined {
   return { start, end, body: text.slice(start, end) }
 }
 
-function readNamespaces(body: string): CodeModeNamespace[] {
+function readNamespaces(body: string, instructionsByServer?: ReadonlyMap<string, string>): CodeModeNamespace[] {
   const namespaces: CodeModeNamespace[] = []
   let current: { name: string; count: number; description: string | undefined; lines: string[] } | undefined
   const flush = (): void => {
     if (current === undefined) return
+    const instructions = instructionsByServer?.get(current.name)
     namespaces.push({
       name: current.name,
       count: current.count,
       description: current.description,
       block: current.lines.join("\n"),
+      ...(instructions !== undefined ? { instructions } : {}),
     })
   }
   for (const line of body.split("\n")) {
@@ -145,6 +170,26 @@ function readNamespaces(body: string): CodeModeNamespace[] {
   }
   flush()
   return namespaces
+}
+
+function readMcpServerEntries(body: string): McpServerEntry[] {
+  return [...body.matchAll(MCP_SERVER_BLOCK)].map((match) => ({
+    name: match[1]?.trim() ?? "",
+    instructions: (match[2] ?? "")
+      .split("\n")
+      .map((line) => line.replace(/^ {4}/, ""))
+      .join("\n")
+      .trim(),
+    block: match[0],
+  }))
+}
+
+function readMcpInstructions(body: string): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const entry of readMcpServerEntries(body)) {
+    if (entry.name && entry.instructions) map.set(entry.name, entry.instructions)
+  }
+  return map
 }
 
 function readSkills(body: string): SkillListing[] {
@@ -173,6 +218,21 @@ function toPartialCatalogIntro(intro: string): string {
   return intro.replace(COMPLETE_DIRECT_CALL, PARTIAL_DIRECT_CALL).replace(COMPLETE_CATALOG, PARTIAL_CATALOG)
 }
 
+function narrowMcpInstructions(text: string, keep: ReadonlySet<string>): string {
+  const section = mcpInstructionsSectionOf(text)
+  if (section === undefined) return text
+  const entries = readMcpServerEntries(section.body)
+  if (entries.length === 0 || entries.every((entry) => keep.has(entry.name))) return text
+  const kept = entries.filter((entry) => keep.has(entry.name)).map((entry) => entry.block).join("")
+  const openStart = section.start - MCP_INSTRUCTIONS_OPEN.length
+  const closeEnd = section.end + MCP_INSTRUCTIONS_CLOSE.length
+  if (kept.length === 0) {
+    const trailing = text.slice(closeEnd).replace(/^\n{1,2}/, "")
+    return `${text.slice(0, openStart)}${trailing}`
+  }
+  return `${text.slice(0, section.start)}${kept}${MCP_INSTRUCTIONS_CLOSE}${text.slice(closeEnd)}`
+}
+
 function narrowSkills(text: string, keep: ReadonlySet<string>): string {
   const section = skillsSectionOf(text)
   if (section === undefined) return text
@@ -189,5 +249,5 @@ function narrowSkills(text: string, keep: ReadonlySet<string>): string {
 
 function hiddenSkillsLine(hidden: readonly SkillListing[]): string {
   const ids = hidden.map((skill) => skill.id).join(", ")
-  return `Other skills are available but not described here: ${ids}. Load one with the skill tool by its ID when the task clearly needs it.`
+  return `Other skills are available but not described here: ${ids}. Load any needed skill with the skill tool by its ID.`
 }

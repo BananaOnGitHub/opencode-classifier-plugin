@@ -84,7 +84,7 @@ function candidatesOf(catalog: CapabilityCatalog): CapabilityCandidate[] {
       key: `namespace:${namespace.name}`,
       kind: "namespace" as const,
       name: namespace.name,
-      summary: namespace.block,
+      summary: namespace.instructions ? `${namespace.block}\n${namespace.instructions}` : namespace.block,
     })),
   ]
 }
