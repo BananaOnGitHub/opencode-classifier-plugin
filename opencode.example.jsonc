@@ -12,7 +12,16 @@
               "openai/your-chatgpt-model",
               "antigravity-acp/your-agy-model",
               "github-copilot/your-copilot-model"
-            ]
+            ],
+            "safetyMargin": 0.10,
+            "quota": {
+              "enabled": true,
+              "maxAgeSeconds": 900,
+              // OpenAI quota comes from Codex and is only a conservative proxy.
+              "reserves": { "openai": 0.25 }
+              // "exportPath": "~/.cache/opencode/quota-export.json",
+              // "providers": { "my-agy-provider": "google-agy" }
+            }
           }
         }
       }

@@ -53,6 +53,15 @@ function stringList(value: unknown): string[] {
     .map((item) => item.trim())
 }
 
+function numberMap(value: unknown, min: number, max: number): Record<string, number> {
+  const input = record(value)
+  const out: Record<string, number> = {}
+  for (const [key, item] of Object.entries(input)) {
+    if (typeof item === "number" && Number.isFinite(item)) out[key.trim()] = Math.min(max, Math.max(min, item))
+  }
+  return out
+}
+
 /** A configured list replaces the default only when it is non-empty. */
 function listOr(value: unknown, fallback: readonly string[]): string[] {
   const list = stringList(value)
@@ -119,7 +128,11 @@ export function resolveOptions(raw: unknown, runtime: "v1" | "v2" = "v1"): Resol
         providerAliases: stringMap(models.providerAliases),
         referenceCatalog: expandHome(str(models.referenceCatalog, defaultReferencePath())),
         quota: {
-          enabled: legacyDefaults && bool(modelsQuota.enabled, true),
+          enabled: bool(modelsQuota.enabled, true),
+          exportPath: expandHome(str(modelsQuota.exportPath, "")),
+          maxAgeSeconds: integer(modelsQuota.maxAgeSeconds, 900, 30, 86_400),
+          providers: stringMap(modelsQuota.providers),
+          reserves: numberMap(modelsQuota.reserves, 0, 0.9),
           binary: str(modelsQuota.binary, DEFAULT_QUOTA_BINARY),
           args: listOr(modelsQuota.args, DEFAULT_QUOTA_ARGS),
           vendorArgs: listOr(modelsQuota.vendorArgs, DEFAULT_VENDOR_ARGS),

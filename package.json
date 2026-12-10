@@ -49,6 +49,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.5.1"
+    "@opencode/plugin": "^2.5.1",
+    "jsonc-parser": "^3.3.1"
   }
 }

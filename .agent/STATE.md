@@ -1,7 +1,31 @@
 # .agent/STATE.md
 
 Last updated: 2026-12-10
-Current phase: Phase 1 complete. Await explicit approval for Phase 2.
+Current phase: Phase 2 complete. Await explicit approval for Phase 3.
+
+## Phase 2 — Delivered
+
+- V2 Auto reads the existing `quota-export.json` directly using filesystem read + JSON parse. It does not invoke `opencode-quota show`, start native provider runtimes, refresh data, call provider endpoints, or resolve provider credentials. The existing V1 `ai-usagebar` adapter is unchanged.
+- Verified against the checked-out `opencode-quota` **6.3.0**, `src/lib/quota-export-types.ts`, `src/lib/quota-export.ts`, `src/settings/display.ts`, `src/settings/file.ts`, and `src/lib/opencode-runtime-paths.ts`. Export schema is version 3: top-level `exportedAt`, `fromCache`, `cacheAgeSeconds`, and `providers`; provider rows use statuses `ok`, `partial`, `error`, or `unavailable`; entries distinguish `renderType: "percent"` (`percentRemaining`) from `renderType: "value"` (`value`), and carry `resultType`, `window`, `windowDurationMinutes`, `resetAt` (Unix seconds), account and authority metadata. The server publisher writes the export from an already-held snapshot and makes no provider request for publication.
+- Export path precedence: explicit `routing.models.quota.exportPath`, then read-only parsing of `system.exportPath` from Quota's JSONC `settings.jsonc` under `OPENCODE_CONFIG_DIR` or the XDG config directory, then `$XDG_CACHE_HOME/opencode/quota-export.json` (default `~/.cache/opencode/quota-export.json`). The new direct `jsonc-parser` dependency is used only to read this optional path setting; no settings are written or credentials read.
+- Runtime-to-export defaults: OpenAI → `openai`, Antigravity ACP → `google-agy`, Copilot → `copilot`; runtime aliases include `chatgpt`, `codex`, `google-agy-auth`, and Copilot runtime spellings. `quota.providers` can explicitly map runtime IDs to export provider IDs (and overrides the V2 fallback `routing.models.providerPools`), while `routing.models.providerAliases` can map a runtime alias. No `openrouter` or other paid fallback is introduced.
+- Applicable quota rows are only `resultType: "quota"`; MCP and Code Review rows do not gate general model inference. All applicable simultaneous windows must clear the reserve. `windowDurationMinutes` and recognized labels map to seconds; source `resetAt` is retained as ISO time. If an applicable reset has passed, the data is stale. OpenAI `Codex` has a 25% default reserve because it may not match the ChatGPT entitlement in OpenCode; all other providers default to `routing.models.safetyMargin` (10%). `quota.reserves` overrides are fractions (0–0.9), keyed by runtime or export provider.
+- Status behavior is fail-closed: absent/malformed exports or missing providers are unavailable; old provider `fetchedAt` or passed reset is stale; a known zero/negative remaining percentage is exhausted; remaining quota at/below reserve is reserved; provider errors/partial rows/unmatched windows/missing percentages are unknown. Only an explicit `resultType: "quota"` value row with `Unlimited` is unrestricted. A balance row such as unlimited Codex credits, an absent row, or `quota.enabled: false` is never treated as unlimited. For multiple account rows, the most constrained applicable windows are combined, conservatively.
+- Auto retains Phase 1's incumbent preference, persisted route ownership, manual override behavior and native `switchModel`. It tries the quota gate before checking the provider's public OAuth connection kind; ACP still needs no OpenCode credential metadata. If all candidates are not known safe, prompt admission fails and the user may select a model manually.
+- Documentation and `opencode.example.jsonc` now require enabling Quota's **Quota file (JSON)** (`system.exportFile: true`) and describe path discovery, staleness, family mapping, and reserves.
+
+### Phase 1 test-reduction review
+
+- Compared the committed Phase 0 V2 test file with the Phase 1 version: the V2 adapter suite went from 26 to 15 tests, while the overall suite went from 199 to 188. This was an intentional adapter replacement: the removed cases were coupled to the former V2 Jev + `ai-usagebar` subscription router, its quality-floor/scoring, retry wiring, or its V2 speed observer—not missing Phase 1 source behavior. The deterministic replacement covered the core Auto selection, persistence, manual selection and ACP cases.
+- Reintroduced V2 integration coverage for optional permission handling (host allow/deny, cached safe decision, risky ask, classifier failure), optional agent routing, and optional capability-context narrowing. Current `test/v2.test.ts` has 24 tests; the only two former V2 tests without a live V2 equivalent are the speed-persistence hook and router retry failover. Speed is not consumed by deterministic Phase 2 and can be revisited with Phase 3 scoring; retry/failover remains explicitly deferred to Phase 4. The independent pure speed observer, permission, capability, and failover suites still run.
+
+### Phase 2 validation
+
+- `npm run check`: TypeScript passes; **209 tests passed, 0 failed**.
+- `npm run pack:check`: passes; the tarball includes `src/quota/opencode-export.ts` and `test/opencode-export.test.ts` is excluded as expected.
+- `git diff --check`: passes.
+- Focused fixture coverage includes v3 validation, XDG/default and custom JSONC export paths, runtime/provider aliases, Copilot/OpenAI/AGY quota rows, family-scoped shared AGY windows, multiple windows/accounts, durations and resets, per-provider age vs global `cacheAgeSeconds`, reserves, exhausted/partial/error/unavailable/stale/unknown/unrestricted distinctions, and V2 manual/Auto behavior when quota is bad.
+- No live inference, quota refresh, provider endpoint request, global OpenCode configuration change, or edit to the Quota/ACP checkouts was made.
 
 ## Phase 1 — Delivered
 

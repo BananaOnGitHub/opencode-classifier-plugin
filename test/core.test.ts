@@ -359,6 +359,10 @@ test("configuration resolves zero-config routing without a router block", () => 
   assert.deepEqual(resolved.exclude, [])
   assert.deepEqual(resolved.quota, {
     enabled: true,
+    exportPath: "",
+    maxAgeSeconds: 900,
+    providers: {},
+    reserves: {},
     binary: "ai-usagebar",
     args: ["usage", "--json"],
     vendorArgs: ["vendors", "--json"],

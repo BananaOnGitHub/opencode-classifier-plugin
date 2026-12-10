@@ -43,8 +43,8 @@ export interface ModelRoutingOptions {
    */
   exclude?: string[]
   /**
-   * Provider ID → `ai-usagebar` vendor ID, for providers the automatic
-   * association cannot place (for example `{ "my-proxy": "anthropic" }`).
+   * V1 provider ID → ai-usagebar vendor ID; on V2 it is also a fallback
+   * export-provider mapping (for example `{ "my-proxy": "copilot" }`).
    */
   providerPools?: Record<string, string>
   /**
@@ -57,14 +57,19 @@ export interface ModelRoutingOptions {
   referenceCatalog?: string
   quota?: {
     enabled?: boolean
-    /** Executable that reports subscription quota. */
+    /** OpenCode Quota schema-v3 export file. Default: XDG cache quota-export.json. */
+    exportPath?: string
+    /** Maximum age of both the provider row and exported snapshot. */
+    maxAgeSeconds?: number
+    /** Provider ID -> canonical export provider ID (e.g. antigravity-acp -> google-agy). */
+    providers?: Record<string, string>
+    /** Provider ID / canonical export provider ID -> reserved fraction from 0 to 0.9. */
+    reserves?: Record<string, number>
+    /** V1-only ai-usagebar compatibility settings. */
     binary?: string
-    /** Arguments that make the binary print its usage document as JSON. */
     args?: string[]
-    /** Arguments that make the binary list vendors and their auth kind as JSON. */
     vendorArgs?: string[]
     timeoutMs?: number
-    /** How long a quota snapshot stays fresh before a refetch. */
     refreshSeconds?: number
   }
   /**
@@ -187,7 +192,7 @@ export interface ResolvedOptions {
       providerPools: Record<string, string>
       providerAliases: Record<string, string>
       referenceCatalog: string
-      quota: Required<NonNullable<ModelRoutingOptions["quota"]>>
+      quota: Required<Pick<NonNullable<ModelRoutingOptions["quota"]>, "enabled" | "exportPath" | "maxAgeSeconds" | "providers" | "reserves" | "binary" | "args" | "vendorArgs" | "timeoutMs" | "refreshSeconds">>
       thresholds: Required<NonNullable<ModelRoutingOptions["thresholds"]>>
     }
     agents: {

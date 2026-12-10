@@ -54,6 +54,10 @@ test("resolveOptions works with zero routing configuration", () => {
   assert.deepEqual(resolved.providerPools, {})
   assert.match(resolved.referenceCatalog, /opencode\/models\.json$/)
   assert.equal(resolved.quota.enabled, true)
+  assert.equal(resolved.quota.exportPath, "")
+  assert.equal(resolved.quota.maxAgeSeconds, 900)
+  assert.deepEqual(resolved.quota.providers, {})
+  assert.deepEqual(resolved.quota.reserves, {})
   assert.equal(resolved.quota.binary, "ai-usagebar")
   assert.deepEqual(resolved.quota.args, ["usage", "--json"])
   assert.deepEqual(resolved.quota.vendorArgs, ["vendors", "--json"])
@@ -65,6 +69,24 @@ test("resolveOptions works with zero routing configuration", () => {
     deepReasoning: 0.72,
     highRisk: 0.72,
   })
+})
+
+test("V2 quota options configure the normalized export path, staleness, aliases, and reserves", () => {
+  const resolved = resolveOptions({
+    routing: { models: { quota: {
+      enabled: false,
+      exportPath: "~/cache/quota-export.json",
+      maxAgeSeconds: 100_000,
+      providers: { "antigravity-acp": "google-agy" },
+      reserves: { openai: 0.4, copilot: 4, invalid: "high" },
+    } } },
+  }, "v2").routing.models.quota
+
+  assert.equal(resolved.enabled, false)
+  assert.equal(resolved.exportPath, `${homedir()}/cache/quota-export.json`)
+  assert.equal(resolved.maxAgeSeconds, 86_400)
+  assert.deepEqual(resolved.providers, { "antigravity-acp": "google-agy" })
+  assert.deepEqual(resolved.reserves, { openai: 0.4, copilot: 0.9 })
 })
 
 test("routing options parse and clamp out-of-range values", () => {
@@ -209,7 +231,7 @@ test("opencode.example.jsonc uses the V2 plugins object shape", async () => {
   const resolved = resolveOptions(options, "v2")
   assert.equal(resolved.routing.models.enabled, true)
   assert.equal(resolved.routing.models.candidates.length, 3)
-  assert.equal(resolved.routing.models.quota.enabled, false)
+  assert.equal(resolved.routing.models.quota.enabled, true)
   assert.equal(resolved.routing.agents.enabled, false)
   assert.equal(resolved.autoMode.enabled, false)
   assert.equal(resolved.context.toolOutput.enabled, false)

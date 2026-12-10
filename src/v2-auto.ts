@@ -6,6 +6,8 @@ import {
   parseModelRef,
   sameModelRef,
 } from "./config.ts"
+import { quotaForModel, readQuotaExport } from "./quota/opencode-export.ts"
+import type { ModelQuotaSnapshot, QuotaExportOptions } from "./quota/opencode-export.ts"
 import { compileExclusions } from "./routing/exclude.ts"
 import type { Trace } from "./trace.ts"
 import type { ModelRef, ResolvedOptions } from "./types.ts"
@@ -73,11 +75,12 @@ export async function setupAutoRouting(
     // Reuse the incumbent if it is still eligible; otherwise use list order.
     const incumbent = candidates.find((candidate) => sameModelRef(candidate, selected))
     const ordered = incumbent ? [incumbent, ...candidates.filter((candidate) => candidate !== incumbent)] : candidates
-    const target = await selectTarget(ctx, ordered, isExcluded)
+    const quotaOptions = quotaOptionsOf(options)
+    const target = await selectTarget(ctx, ordered, isExcluded, quotaOptions, options.quota.enabled, trace, sessionID)
     const latest = await ctx.session.get({ sessionID })
     if (controller.signal.aborted || !latest.model || !sameModelRef(selected, normalizeRef(latest.model))) return
     if (!target) {
-      throw new Error("Auto has no eligible model. Check the configured candidates and provider sign-ins, or select a model manually.")
+      throw new Error("Auto has no eligible model. Check provider sign-ins and the OpenCode Quota export (v3, enabled, and fresh), or select a model manually.")
     }
     if (sameModelRef(target, selected)) return
 
@@ -133,33 +136,97 @@ async function inSession(sessionID: string, run: () => Promise<void>): Promise<v
   }
 }
 
+function quotaOptionsOf(options: ModelOptions): QuotaExportOptions {
+  return {
+    ...(options.quota.exportPath ? { path: options.quota.exportPath } : {}),
+    maxAgeSeconds: options.quota.maxAgeSeconds,
+    safetyMargin: options.safetyMargin,
+    reserves: options.quota.reserves,
+    providers: { ...options.providerPools, ...options.quota.providers },
+    aliases: options.providerAliases,
+  }
+}
+
 async function selectTarget(
   ctx: Plugin.Context,
   candidates: readonly ModelRef[],
   isExcluded: ReturnType<typeof compileExclusions>,
+  quotaOptions: QuotaExportOptions,
+  quotaEnabled: boolean,
+  trace: Trace,
+  sessionID: string,
 ): Promise<ModelRef | undefined> {
-  const { data: models } = await ctx.model.list()
+  if (!quotaEnabled) {
+    trace("v2 Auto candidates skipped", { sessionID, reason: "quota gating is disabled; unknown quota is not treated as unlimited" })
+    return
+  }
+
+  let quotaDocument: unknown
+  try {
+    quotaDocument = await readQuotaExport(quotaOptions.path)
+  } catch (error) {
+    trace("v2 quota export unavailable", { sessionID, reason: error instanceof Error ? error.message : String(error) })
+    return
+  }
+
+  let models: Awaited<ReturnType<Plugin.Context["model"]["list"]>>["data"]
+  try {
+    ;({ data: models } = await ctx.model.list())
+  } catch (error) {
+    trace("v2 model catalog unavailable", { sessionID, reason: error instanceof Error ? error.message : String(error) })
+    return
+  }
   const checked = new Map<string, boolean>()
   for (const candidate of candidates) {
     const { providerID, id, variant } = candidate
-    if (isExcluded(providerID, id)) continue
+    if (isExcluded(providerID, id)) {
+      trace("v2 Auto candidate skipped", { sessionID, model: formatModelRef(candidate), reason: "excluded by configuration" })
+      continue
+    }
     const model = models.find((entry) => entry.providerID === providerID && entry.id === id)
-    if (!model?.enabled || (model.type && model.type !== "chat") || model.status === "deprecated") continue
-    if (variant && !model.variants.some((entry) => entry.id === variant)) continue
-
-    if (providerID === ACP_PROVIDER_ID) {
-      if (model.package === ACP_PACKAGE) return candidate
+    if (!model?.enabled || (model.type && model.type !== "chat") || model.status === "deprecated") {
+      trace("v2 Auto candidate skipped", { sessionID, model: formatModelRef(candidate), reason: "not enabled in the chat model catalog" })
+      continue
+    }
+    if (variant && !model.variants.some((entry) => entry.id === variant)) {
+      trace("v2 Auto candidate skipped", { sessionID, model: formatModelRef(candidate), reason: "configured reasoning variant is unavailable" })
+      continue
+    }
+    if (providerID === ACP_PROVIDER_ID && model.package !== ACP_PACKAGE) {
+      trace("v2 Auto candidate skipped", { sessionID, model: formatModelRef(candidate), reason: "not registered by the official Antigravity ACP bridge" })
       continue
     }
 
-    // Read only the host's connection kind. Never resolve a credential or
-    // infer subscription status from a missing/zero catalog price.
-    if (!checked.has(providerID)) {
-      const connection = await ctx.integration.connection.active(providerID).catch(() => undefined)
-      checked.set(providerID, connection?.type === "credential" && connection.method === "oauth" && !connection.status)
+    const quota = quotaForModel(quotaDocument, candidate, quotaOptions)
+    traceQuotaDecision(trace, sessionID, candidate, quota)
+    if (quota.status !== "available" && quota.status !== "unrestricted") continue
+
+    if (providerID !== ACP_PROVIDER_ID) {
+      // Read only public connection metadata. Never resolve credentials.
+      if (!checked.has(providerID)) {
+        const connection = await ctx.integration.connection.active(providerID).catch(() => undefined)
+        checked.set(providerID, connection?.type === "credential" && connection.method === "oauth" && !connection.status)
+      }
+      if (!checked.get(providerID)) {
+        trace("v2 Auto candidate skipped", { sessionID, model: formatModelRef(candidate), reason: "provider has no active OAuth connection" })
+        continue
+      }
     }
-    if (checked.get(providerID)) return candidate
+    return candidate
   }
+}
+
+function traceQuotaDecision(trace: Trace, sessionID: string, model: ModelRef, quota: ModelQuotaSnapshot): void {
+  trace("v2 Auto quota decision", {
+    sessionID,
+    model: formatModelRef(model),
+    provider: quota.exportProviderID,
+    status: quota.status,
+    reason: quota.reason,
+    remainingPercent: quota.remainingPercent,
+    reservePercent: quota.reservePercent,
+    windows: quota.windows.map((window) => ({ id: window.id, remainingPercent: window.remainingPercent, resetsAt: window.resetsAt })),
+  })
 }
 
 async function registerAutoModel(ctx: Plugin.Context): Promise<void> {

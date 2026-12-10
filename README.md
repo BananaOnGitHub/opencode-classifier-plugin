@@ -24,11 +24,47 @@ metered API key or Agent Platform, leave it out of your Auto list. OAuth
 connection metadata does not establish a provider's allowance or overage
 settings.
 
-Auto requires no classifier credential and makes no quota requests. It has no
-cross-provider retries after inference starts. Permission automation, agent
-routing and context filtering are off by default on V2. To use one of those
-legacy features, set `decision.enabled: true` and explicitly enable that
-feature. Auto can be disabled independently with `routing.models.enabled: false`.
+The quota integration makes no classifier calls, provider quota requests, or
+credential reads. It reads OpenCode Quota's existing local JSON export. Before using Auto,
+enable **Quota file (JSON)** in the Quota plugin settings (`system.exportFile:
+true`). That plugin writes `quota-export.json` as snapshots update; it does not
+poll because Auto reads it. If the file is absent, invalid, too old, incomplete,
+or has no applicable quota row, Auto skips that candidate. If no candidate has
+known safe capacity, admission fails without changing the model; manual model
+selection remains available.
+
+The default export path is `$XDG_CACHE_HOME/opencode/quota-export.json` (or
+`~/.cache/opencode/quota-export.json`) in the OpenCode server environment. The
+router reads Quota's `opencode-quota/settings.jsonc` to discover an optional
+`system.exportPath`; `routing.models.quota.exportPath` can override it. This
+settings read is local and read-only. The default maximum age is 900 seconds.
+The normal reserve is 10%; OpenAI/Codex has a separate default 25% reserve
+because its reading is only a proxy for ChatGPT subscription capacity. Override
+reserves with fractions in `routing.models.quota.reserves` (for example,
+`{ "openai": 0.35, "copilot": 0.15 }`).
+
+Quota provider mappings default to `openai` → `openai`, `antigravity-acp` →
+`google-agy`, and `github-copilot` → `copilot`. Use
+`routing.models.quota.providers` to map another runtime provider ID to an export
+provider ID (`routing.models.providerPools` is a V2 fallback), or
+`routing.models.providerAliases` to identify a runtime alias.
+Antigravity Gemini and Claude/GPT models use their respective shared family
+windows. Every applicable window must clear the reserve; the most constrained
+window governs. Reset timestamps are retained and already-passed resets make a
+snapshot stale. Repeated account rows are combined conservatively by applying
+every reported quota window.
+
+Only an explicit quota row whose value is `Unlimited` is treated as genuinely
+unrestricted. Missing rows, balance/usage rows, provider errors, and partial
+snapshots are not unlimited. `routing.models.quota.enabled: false` fails closed
+for Auto rather than bypassing quota checks. Codex/ChatGPT usage is never
+assumed to match exactly.
+
+Auto has no cross-provider retries after inference starts. Permission
+automation, agent routing and context filtering are off by default on V2. To
+use one of those legacy features, set `decision.enabled: true` and explicitly
+enable that feature. Auto can be disabled independently with
+`routing.models.enabled: false`.
 
 ## Legacy Jev routing for OpenCode 1.18
 
@@ -85,9 +121,9 @@ If your installed OpenCode reports a 1.18 version, you do not need to install a 
 opencode --version
 ```
 
-## The selectable model router
+## Legacy V1 selectable model router
 
-The plugin injects a custom provider into OpenCode's merged configuration during the `config` hook.
+For OpenCode 1.18, the plugin injects a custom provider into the merged configuration during the `config` hook.
 
 It appears in `/models` as:
 
