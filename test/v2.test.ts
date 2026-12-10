@@ -1,1075 +1,372 @@
-import test from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-
+import { EventEmitter, on } from "node:events"
+import test from "node:test"
+import type { Plugin } from "@opencode/plugin"
+import type { ModelRef } from "../src/types.ts"
 import { setupV2 } from "../src/v2.ts"
-import type {
-  ActiveSubscription,
-  PoolPressure,
-  QuotaLedger,
-  QuotaPoolState,
-} from "../src/routing/contracts.ts"
 
-interface HookCalls {
-  permission: Array<(event: any) => Promise<void> | void>
-  prompt: Array<(event: any) => Promise<void> | void>
-  context: Array<(event: any) => Promise<void> | void>
-  retry: Array<(event: any) => Promise<void> | void>
+const AUTO = { providerID: "jev-model-router", id: "auto" }
+const OPENAI = { providerID: "openai", id: "chatgpt", variant: "low" }
+const ACP = { providerID: "antigravity-acp", id: "gemini" }
+const COPILOT = { providerID: "github-copilot", id: "copilot-chat" }
+const MANUAL = { providerID: "opencode", id: "manual" }
+
+const OPTIONS = {
+  routing: { models: { enabled: true, candidates: ["openai/chatgpt#low", "antigravity-acp/gemini", "github-copilot/copilot-chat"] } },
 }
 
-interface MockContext {
-  ctx: any
-  hooks: HookCalls
-  switchedModels: unknown[]
-  switchedAgents: unknown[]
-  addedProviders: unknown[]
-  permissionRequests: unknown[]
-  emit: (event: Record<string, unknown>) => Promise<void>
-}
-
-interface MockScenario {
-  readonly catalog?: readonly unknown[]
-  readonly connections?: Record<string, unknown>
-}
-
-interface FakeQuotaPool {
-  readonly poolID: string
-  readonly usedPercent: number | null
-}
-
-const VIRTUAL_MODEL = { providerID: "jev-model-router", id: "auto" }
-
-/** What `ai-usagebar` reports by default: Codex by OAuth, Go and Z.AI by key. */
-const DEFAULT_SUBSCRIPTIONS: readonly ActiveSubscription[] = [
-  { id: "openai", label: "Codex (ChatGPT Team)", requireOAuth: true },
-  { id: "opencode-go", label: "OpenCode Go", requireOAuth: false },
-  { id: "zai", label: "Z.AI (GLM Coding Pro)", requireOAuth: false },
-]
-
-function mockContext(
-  rawOptions: Record<string, unknown>,
-  modelDefault: { providerID: string; id: string } | null = VIRTUAL_MODEL,
-  sessionModel: { providerID: string; id: string } | undefined = undefined,
-  scenario: MockScenario = {},
-): MockContext {
-  const hooks: HookCalls = { permission: [], prompt: [], context: [], retry: [] }
-  const switchedModels: unknown[] = []
-  const switchedAgents: unknown[] = []
-  const addedProviders: unknown[] = []
-  const permissionRequests: unknown[] = []
-  const pendingEvents: Record<string, unknown>[] = []
-  const stored = new Map<string, unknown>()
-  let drain: (() => void) | undefined = undefined
-
-  const ctx = {
-    app: { version: "2.0.15-test" },
-    location: { directory: "/workspace" },
-    options: rawOptions,
-    storage: {
-      async get(key: string) {
-        return stored.get(key)
-      },
-      async set(key: string, value: unknown) {
-        stored.set(key, value)
-      },
-    },
-    permission: {
-      async hook(_name: string, callback: (event: any) => Promise<void> | void) {
-        hooks.permission.push(callback)
-        return { dispose: async () => {} }
-      },
-      async reply(input: unknown) {
-        permissionRequests.push(input)
-      },
-    },
-    session: {
-      async hook(
-        name: "prompt" | "context" | "retry",
-        callback: (event: any) => Promise<void> | void,
-      ) {
-        hooks[name].push(callback)
-        return { dispose: async () => {} }
-      },
-      async switchModel(input: unknown) {
-        switchedModels.push(input)
-      },
-      async switchAgent(input: unknown) {
-        switchedAgents.push(input)
-      },
-      async get() {
-        return {
-          id: "ses_1",
-          ...(sessionModel ? { model: sessionModel } : {}),
-        }
-      },
-    },
-    provider: {
-      async transform(callback: (editor: any) => void) {
-        callback({
-          get: () => undefined,
-          add: (input: unknown) => {
-            addedProviders.push(input)
-          },
-        })
-        return { dispose: async () => {} }
-      },
-    },
-    integration: {
-      connection: {
-        async active(integrationID: string) {
-          return (scenario.connections ?? defaultConnections())[integrationID]
-        },
-      },
-    },
-    model: {
-      async list() {
-        return {
-          location: { directory: "/workspace" },
-          data: [...(scenario.catalog ?? defaultCatalog())],
-        }
-      },
-      async default() {
-        return {
-          location: { directory: "/workspace" },
-          data: modelDefault,
-        }
-      },
-    },
-    event: {
-      subscribe() {
-        const iterable: AsyncIterable<unknown> = {
-          [Symbol.asyncIterator]() {
-            return {
-              async next(): Promise<IteratorResult<unknown>> {
-                const event = pendingEvents.shift()
-                if (event) return { value: event, done: false }
-                await new Promise<void>((resolve) => {
-                  drain = resolve
-                })
-                const queued = pendingEvents.shift()
-                return queued
-                  ? { value: queued, done: false }
-                  : { value: undefined, done: true }
-              },
-            }
-          },
-        }
-        return iterable
-      },
-    },
-  }
-
-  const emit = async (event: Record<string, unknown>) => {
-    pendingEvents.push(event)
-    drain?.()
-    drain = undefined
-    await new Promise((resolve) => setImmediate(resolve))
-    await new Promise((resolve) => setImmediate(resolve))
-  }
-
+function catalogModel(ref: ModelRef, overrides: Record<string, unknown> = {}) {
   return {
-    ctx,
-    hooks,
-    switchedModels,
-    switchedAgents,
-    addedProviders,
-    permissionRequests,
-    emit,
-  }
-}
-
-function hostModel(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
+    id: ref.id,
+    modelID: `${ref.id}-wire-id`,
+    providerID: ref.providerID,
     enabled: true,
-    capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
-    limit: { context: 400_000, output: 128_000 },
-    variants: [],
-    cost: [],
+    status: "active",
+    type: "chat",
+    ...(ref.providerID === ACP.providerID ? { package: "aisdk:antigravity-acp" } : {}),
+    variants: ref.variant ? [{ id: ref.variant }] : [],
     ...overrides,
   }
 }
 
-function glmVariants(): Array<Record<string, unknown>> {
-  return [{ id: "low" }, { id: "high" }, { id: "max" }].map((variant) => ({
-    id: variant.id,
-    settings: {},
-  }))
-}
-
-/**
- * One model per interesting provider: an OAuth-gated subscription (openai), a
- * presence-proved subscription (opencode-go, my-glm), and a pay-as-you-go
- * catalog entry (opencode) that must never be routed.
- */
-function defaultCatalog(): unknown[] {
-  return [
-    hostModel({
-      providerID: "openai",
-      modelID: "gpt-5.3-codex-spark",
-      name: "GPT-5.3 Codex Spark",
-      variants: [{ id: "medium", settings: {} }, { id: "high", settings: {} }],
-    }),
-    hostModel({
-      providerID: "opencode-go",
-      modelID: "glm-5.3-flash",
-      name: "GLM 5.3 Flash",
-      variants: glmVariants(),
-    }),
-    hostModel({
-      providerID: "opencode",
-      modelID: "muse-spark-1.3",
-      name: "Muse Spark",
-      cost: [{ input: 0.4, output: 2, cache: { read: 0.1, write: 0 } }],
-    }),
-    hostModel({
-      providerID: "my-glm",
-      modelID: "glm-5.3",
-      name: "GLM 5.3",
-      variants: glmVariants(),
-    }),
-  ]
-}
-
-function defaultConnections(): Record<string, unknown> {
-  return {
-    openai: { type: "credential", id: "cred_1", label: "ChatGPT", method: "oauth" },
-    opencode: { type: "env", name: "OPENCODE_ZEN" },
-    "zai-coding-plan": { type: "env", name: "ZAI_CODING_KEY" },
-    "kimi-code-plan-global": { type: "env", name: "KIMI_CODING_KEY" },
+function host(initial: ModelRef = AUTO) {
+  const events = new EventEmitter()
+  const storage = new Map<string, unknown>()
+  const connections = new Map<string, unknown>([
+    ["openai", { type: "credential", id: "openai-login", method: "oauth" }],
+    ["github-copilot", { type: "credential", id: "copilot-login", method: "oauth" }],
+  ])
+  const connectionReads: string[] = []
+  const switches: Array<{ sessionID: string; model: ModelRef }> = []
+  const history: unknown[] = []
+  const session: { id: string; model: ModelRef; parentID?: string; time: { updated: number } } = {
+    id: "ses_1",
+    model: initial,
+    time: { updated: 1 },
   }
-}
+  let models = [catalogModel(OPENAI), catalogModel(ACP), catalogModel(COPILOT), catalogModel(MANUAL)]
+  let readCatalog = async () => ({ data: models })
+  let switchError: Error | undefined
 
-function fakePressure(state: QuotaPoolState | undefined, poolID: string): PoolPressure {
-  const used = (state?.windows ?? [])
-    .map((window) => window.usedPercent)
-    .filter((value): value is number => value !== null)
-  const worst = used.length === 0 ? null : Math.max(...used)
-  return {
-    poolID,
-    known: worst !== null,
-    worstUsedPercent: worst,
-    headroomRatio: worst === null ? null : Math.max(0, (100 - worst) / 100),
-    status: state?.status ?? "unknown",
-    nextResetAt: null,
-  }
-}
-
-/**
- * Plain-object ledger: no process is spawned and a hanging refresh stays
- * pending forever, which is exactly what the bounded prompt wait must survive.
- */
-function fakeQuotaLedger(
-  pools: readonly FakeQuotaPool[] = [],
-  behavior: {
-    readonly hangRefresh?: boolean
-    readonly subscriptions?: readonly ActiveSubscription[]
-  } = {},
-): QuotaLedger {
-  const subscriptions = behavior.subscriptions ?? DEFAULT_SUBSCRIPTIONS
-  const states: QuotaPoolState[] = pools.map((pool) => {
-    const used = pool.usedPercent
-    return {
-      poolID: pool.poolID,
-      label: pool.poolID,
-      status: used === null ? "unknown" : used >= 100 ? "exhausted" : "available",
-      windows:
-        used === null
-          ? []
-          : [
-              {
-                id: "5h",
-                label: "5h",
-                windowSecs: null,
-                usedPercent: used,
-                resetsAt: null,
-                dimension: "inference" as const,
-              },
-            ],
-      fetchedAt: null,
-      error: null,
-    }
-  })
-  return {
-    pools: () => states,
-    pool: (poolID: string) => states.find((state) => state.poolID === poolID),
-    pressure: (poolID: string) =>
-      fakePressure(states.find((state) => state.poolID === poolID), poolID),
-    subscriptions: () => subscriptions,
-    refresh: behavior.hangRefresh === true ? () => new Promise<void>(() => {}) : async () => {},
-    dispose: () => {},
-  }
-}
-
-function pluginOptions(extra: Record<string, unknown> = {}) {
-  return {
-    decision: { apiKey: "test", retries: 0 },
-    routing: {
-      models: {
-        referenceCatalog: "/nonexistent/opencode/models.json",
-        providerAliases: { "my-glm": "zai-coding-plan" },
-      },
-      agents: { enabled: false },
-    },
-    context: { toolOutput: { enabled: false } },
-    ...extra,
-  }
-}
-
-/**
- * Route a prompt through a fully wired setup with a fake ledger, so tests
- * never shell out to `ai-usagebar`.
- */
-async function setupRouted(
-  mock: MockContext,
-  ledger: QuotaLedger = fakeQuotaLedger(),
-): Promise<void> {
-  await setupV2(mock.ctx, { createLedger: () => ledger })
-}
-
-/**
- * Capture the plugin's trace log for one run. The tracer re-reads
- * `OPENCODE_CLASSIFIER_LOG` on every line, so redirecting it here exposes the
- * routing internals (gate exclusions, relaxed floors) without any new seam.
- */
-async function withTraceLog<T>(run: (readTrace: () => string) => Promise<T>): Promise<T> {
-  const path = join(tmpdir(), `v2-test-${process.pid}-${Date.now()}-${Math.random()
-    .toString(16)
-    .slice(2)}.log`)
-  const previous = process.env.OPENCODE_CLASSIFIER_LOG
-  process.env.OPENCODE_CLASSIFIER_LOG = path
-  try {
-    return await run(() => {
-      try {
-        return readFileSync(path, "utf8")
-      } catch {
-        return ""
-      }
+  function pick(model: ModelRef) {
+    const previous = session.model
+    if (previous.providerID === model.providerID && previous.id === model.id &&
+        (previous.variant ?? "default") === (model.variant ?? "default")) return
+    session.model = model
+    session.time.updated++
+    events.emit("event", {
+      type: "session.model.selected",
+      created: session.time.updated,
+      data: { sessionID: session.id, model, previous },
     })
-  } finally {
-    if (previous === undefined) delete process.env.OPENCODE_CLASSIFIER_LOG
-    else process.env.OPENCODE_CLASSIFIER_LOG = previous
-    rmSync(path, { force: true })
   }
-}
 
-function promptEvent(text: string): Record<string, unknown> {
-  return {
-    sessionID: "ses_1",
-    prompt: { text },
-    delivery: "steer",
-  }
-}
-
-function contextEvent(model: Record<string, unknown>): Record<string, unknown> {
-  return {
-    sessionID: "ses_1",
-    agent: "build",
-    model,
-    system: [],
-    messages: [],
-    tools: {},
-    options: {},
-  }
-}
-
-function routeResponse(
-  complexity: "fast" | "normal" | "deep",
-  probability = 0.95,
-  domain?: string,
-) {
-  const answers: Record<string, unknown> = {
-    complexity: {
-      type: "choice",
-      choice: complexity,
-      probabilities: {
-        fast: complexity === "fast" ? probability : 0.02,
-        normal: complexity === "normal" ? probability : 0.02,
-        deep: complexity === "deep" ? probability : 0.02,
+  async function start(options: unknown = OPTIONS) {
+    const hooks = new Map<string, Array<(event: any) => Promise<void>>>()
+    const commands = new Map<string, (event: { sessionID: string }) => Promise<void>>()
+    const providers: any[] = []
+    const agentSwitches: unknown[] = []
+    const permissionHooks: Array<(event: any) => Promise<void>> = []
+    const ctx = {
+      options,
+      storage: {
+        get: async (key: string) => structuredClone(storage.get(key)),
+        set: async (key: string, value: unknown) => { storage.set(key, structuredClone(value)) },
+        remove: async (key: string) => { storage.delete(key) },
       },
-    },
-    deep_reasoning: { type: "noul", noul: complexity === "deep" ? 0.9 : 0.1 },
-    high_risk: { type: "noul", noul: 0.1 },
-    research: { type: "noul", noul: 0.1 },
-  }
-  if (domain) {
-    answers.domain = {
-      type: "choice",
-      choice: domain,
-      probabilities: { [domain]: 0.95, general: 0.05 },
+      provider: {
+        async transform(callback: (editor: any) => void) {
+          callback({ get: () => undefined, add: (value: unknown) => providers.push(value) })
+        },
+      },
+      command: {
+        async transform(callback: (editor: any) => void) {
+          callback({
+            add: ({ name, execute }: { name: string; execute: (event: { sessionID: string }) => Promise<void> }) =>
+              commands.set(name, execute),
+          })
+        },
+      },
+      permission: {
+        async hook(_name: string, callback: (event: any) => Promise<void>) {
+          permissionHooks.push(callback)
+        },
+      },
+      session: {
+        async hook(name: string, callback: (event: any) => Promise<void>) {
+          hooks.set(name, [...(hooks.get(name) ?? []), callback])
+        },
+        get: async () => structuredClone(session),
+        async switchModel(input: { sessionID: string; model: ModelRef }) {
+          if (switchError) throw switchError
+          switches.push(input)
+          pick(input.model)
+        },
+        async switchAgent(input: unknown) { agentSwitches.push(input) },
+      },
+      model: { list: () => readCatalog() },
+      integration: {
+        connection: {
+          async active(id: string) {
+            connectionReads.push(id)
+            return connections.get(id)
+          },
+          resolve: () => assert.fail("routing must not read credentials"),
+        },
+      },
+      event: {
+        subscribe: ({ types, signal }: { types: string[]; signal: AbortSignal }) => {
+          const stream = on(events, "event", { signal })
+          return (async function* () {
+            for await (const [event] of stream) {
+              if (types.includes(event.type)) yield event
+            }
+          })()
+        },
+      },
+    }
+    const stop = await setupV2(ctx as unknown as Plugin.Context)
+    return {
+      hooks,
+      commands,
+      providers,
+      agentSwitches,
+      permissionHooks,
+      stop,
+      async prompt(text = "Continue") {
+        const input = { sessionID: session.id, prompt: { text }, delivery: "steer" }
+        for (const callback of hooks.get("prompt") ?? []) await callback(input)
+        history.push({ ...input, model: session.model })
+      },
     }
   }
-  return { answers }
-}
 
-function permissionResponse(overrides: Record<string, number> = {}) {
-  const values: Record<string, number> = {
-    read_only: 0.99,
-    modifies_project: 0.01,
-    outside_workspace: 0.01,
-    destructive: 0.01,
-    reversible: 0.99,
-    changes_vcs_history: 0.01,
-    executes_downloaded_code: 0.01,
-    external_side_effect: 0.01,
-    sensitive_data: 0.01,
-    privilege_escalation: 0.01,
-    ...overrides,
-  }
   return {
-    answers: Object.fromEntries(
-      Object.entries(values).map(([key, noul]) => [key, { type: "noul", noul }]),
-    ),
+    start, session, pick, history, switches, connections, connectionReads, storage, events,
+    setCatalog: (updated: typeof models) => { models = updated },
+    setCatalogReader: (read: typeof readCatalog) => { readCatalog = read },
+    rejectSwitch: (error: Error) => { switchError = error },
   }
 }
 
-async function withFetch<T>(
-  handler: typeof fetch,
-  run: () => Promise<T>,
-): Promise<T> {
-  const original = globalThis.fetch
-  globalThis.fetch = handler
-  try {
-    return await run()
-  } finally {
-    globalThis.fetch = original
+test("Auto runs alone, makes no classifier requests, and leaves the prompt untouched", async (t) => {
+  const mock = host()
+  let fetches = 0
+  t.mock.method(globalThis, "fetch", async () => {
+    fetches++
+    throw new Error("unexpected fetch")
+  })
+  const plugin = await mock.start({
+    ...OPTIONS,
+    autoMode: { enabled: true },
+    context: { toolOutput: { enabled: true }, capabilities: { enabled: true } },
+    routing: { ...OPTIONS.routing, agents: { enabled: true } },
+  })
+  t.after(() => plugin.stop?.())
+
+  assert.equal(plugin.providers[0].info.activation, "enabled")
+  assert.equal(plugin.providers[0].info.id, AUTO.providerID)
+  assert.equal(plugin.providers[0].info.settings, undefined)
+  assert.equal(plugin.providers[0].models[0].name, "Auto")
+  assert.equal(plugin.providers[0].models[0].id, AUTO.id)
+  assert.deepEqual([...plugin.hooks.keys()], ["prompt"])
+  assert.deepEqual(plugin.permissionHooks, [])
+  await plugin.prompt("Preserve this text")
+  assert.deepEqual(mock.switches, [{ sessionID: "ses_1", model: OPENAI }])
+  assert.deepEqual(mock.history, [
+    { sessionID: "ses_1", delivery: "steer", prompt: { text: "Preserve this text" }, model: OPENAI },
+  ])
+  assert.equal(fetches, 0)
+})
+
+test("Auto retains its model through a reload and switches providers within the same history", async (t) => {
+  const mock = host()
+  const first = await mock.start()
+  await first.prompt("First turn")
+  first.stop?.()
+
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  await plugin.prompt("Follow-up")
+  assert.deepEqual(mock.switches.map(({ model }) => model), [OPENAI])
+
+  mock.setCatalog([catalogModel(ACP), catalogModel(COPILOT)])
+  await plugin.prompt("Switch to ACP")
+  mock.setCatalog([catalogModel(OPENAI), catalogModel(ACP), catalogModel(COPILOT)])
+  await plugin.prompt("Keep ACP")
+  mock.setCatalog([catalogModel(COPILOT)])
+  await plugin.prompt("Switch to Copilot")
+
+  assert.deepEqual(mock.switches.map(({ model }) => model), [OPENAI, ACP, COPILOT])
+  assert.deepEqual(mock.history.map((turn: any) => turn.sessionID), Array(5).fill("ses_1"))
+  assert.deepEqual(mock.history.map((turn: any) => turn.model), [OPENAI, OPENAI, ACP, ACP, COPILOT])
+  assert.deepEqual(mock.connectionReads, ["openai", "openai", "github-copilot"])
+})
+
+test("an explicit variant change after unload wins over persisted Auto", async (t) => {
+  const mock = host()
+  const first = await mock.start()
+  await first.prompt()
+  first.stop?.()
+  const manual = { ...OPENAI, variant: "high" }
+  mock.pick(manual)
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  await plugin.prompt()
+  assert.deepEqual(mock.session.model, manual)
+  assert.equal(mock.storage.size, 0)
+
+  mock.pick(AUTO)
+  await plugin.prompt()
+  assert.deepEqual(mock.session.model, OPENAI)
+})
+
+test("selecting away from a routed model and back disables Auto", async (t) => {
+  const mock = host()
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  await plugin.prompt()
+  mock.pick(MANUAL)
+  mock.pick(OPENAI)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  mock.setCatalog([catalogModel(ACP)])
+  await plugin.prompt()
+  assert.equal(mock.switches.length, 1)
+  assert.equal(mock.storage.size, 0)
+})
+
+test("/auto-off keeps the exact currently routed model and persists manual mode", async (t) => {
+  const mock = host()
+  const first = await mock.start()
+  await first.prompt()
+  mock.pick(OPENAI) // Same native selection is a no-op.
+  await first.commands.get("auto-off")!({ sessionID: "ses_1" })
+  first.stop?.()
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  mock.setCatalog([catalogModel(ACP)])
+  await plugin.prompt()
+  assert.deepEqual(mock.session.model, OPENAI)
+  assert.equal(mock.switches.length, 1)
+})
+
+test("a manual selection made during discovery wins", async (t) => {
+  const mock = host()
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  mock.setCatalogReader(async () => {
+    mock.pick(MANUAL)
+    return { data: [catalogModel(OPENAI)] }
+  })
+  await plugin.prompt()
+  assert.deepEqual(mock.switches, [])
+  assert.deepEqual(mock.session.model, MANUAL)
+  assert.equal(mock.storage.size, 0)
+})
+
+test("manual sessions and child sessions never enter the Auto candidate scan", async (t) => {
+  const mock = host(MANUAL)
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  mock.setCatalogReader(async () => assert.fail("unexpected catalog read"))
+  await plugin.prompt()
+  mock.session.parentID = "ses_parent"
+  mock.pick(AUTO)
+  await plugin.prompt()
+  assert.deepEqual(mock.switches, [])
+  assert.equal(mock.storage.size, 0)
+})
+
+test("concurrent admissions for one Auto session do not repeat its switch", async (t) => {
+  const mock = host()
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  await Promise.all([plugin.prompt("first"), plugin.prompt("second")])
+  assert.equal(mock.switches.length, 1)
+  assert.equal(mock.history.length, 2)
+})
+
+test("invalid routes are skipped; the ACP model needs no OpenCode connection", async (t) => {
+  const mock = host()
+  mock.connections.set("openai", { type: "credential", id: "api-key", method: "key" })
+  mock.setCatalog([catalogModel(OPENAI), catalogModel(ACP)])
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  await plugin.prompt()
+  assert.deepEqual(mock.session.model, ACP)
+  assert.deepEqual(mock.connectionReads, ["openai"])
+})
+
+test("unavailable variants, disabled models, and an ACP lookalike cannot route", async (t) => {
+  const mock = host()
+  mock.setCatalog([
+    catalogModel(OPENAI, { variants: [{ id: "high" }] }),
+    catalogModel(ACP, { package: "openai-compatible" }),
+    catalogModel(COPILOT, { enabled: false }),
+  ])
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  await assert.rejects(plugin.prompt(), /Auto has no eligible model/)
+  assert.deepEqual(mock.history, [])
+  assert.deepEqual(mock.switches, [])
+  assert.equal(mock.storage.size, 0)
+})
+
+test("a failed native switch does not persist Auto ownership or submit a prompt", async (t) => {
+  const mock = host()
+  mock.rejectSwitch(new Error("host refused the switch"))
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  await assert.rejects(plugin.prompt(), /host refused the switch/)
+  assert.equal(mock.storage.size, 0)
+  assert.deepEqual(mock.history, [])
+  assert.deepEqual(mock.session.model, AUTO)
+})
+
+test("deleting an Auto session removes its persisted route", async (t) => {
+  const mock = host()
+  const plugin = await mock.start()
+  t.after(() => plugin.stop?.())
+  await plugin.prompt()
+  assert.equal(mock.storage.size, 1)
+  mock.events.emit("event", { type: "session.deleted", data: { sessionID: mock.session.id } })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(mock.storage.size, 0)
+})
+
+test("Auto rejects metered and recursive candidates", async () => {
+  for (const candidate of ["openrouter/example", "jev-model-router/auto"]) {
+    await assert.rejects(
+      host().start({ routing: { models: { candidates: [candidate] } } }),
+      /Auto routing does not support/,
+    )
   }
-}
-
-function evaluateEvent(overrides: Record<string, unknown> = {}): {
-  sessionID: string
-  action: string
-  resources: string[]
-  effect: "ask"
-  message?: string
-} {
-  return {
-    sessionID: "ses_1",
-    action: "bash",
-    resources: ["git status"],
-    effect: "ask",
-    ...overrides,
-  }
-}
-
-test("v2 registers the virtual router provider", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("fast")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-    },
-  )
-  assert.equal(mock.addedProviders.length, 1)
-  const added = mock.addedProviders[0] as {
-    info: { id: unknown; name: string }
-    models: Array<{ id: unknown; name: string }>
-  }
-  assert.equal(added.info.name, "jev model router")
-  assert.equal(added.models[0]?.name, "Auto (Jev)")
 })
 
-test("v2 permission hook allows safe commands and caches the decision", async () => {
-  const mock = mockContext(pluginOptions())
-  let jevCalls = 0
-  await withFetch(
-    (async () => {
-      jevCalls += 1
-      return new Response(JSON.stringify(permissionResponse()), { status: 200 })
-    }) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-      assert.equal(mock.hooks.permission.length, 1)
-
-      const first = evaluateEvent()
-      await mock.hooks.permission[0]?.(first)
-      assert.equal(first.effect, "allow")
-
-      const second = evaluateEvent()
-      await mock.hooks.permission[0]?.(second)
-      assert.equal(second.effect, "allow")
-      assert.equal(jevCalls, 1)
-    },
-  )
+test("without a configured pool, V2 defaults register no features", async (t) => {
+  const plugin = await host().start({})
+  t.after(() => plugin.stop?.())
+  assert.deepEqual(plugin.providers, [])
+  assert.equal(plugin.hooks.size, 0)
+  assert.deepEqual(plugin.permissionHooks, [])
 })
 
-test("v2 permission hook preserves explicit host effects without calling Jev", async () => {
-  const mock = mockContext(pluginOptions())
-  let jevCalls = 0
-  await withFetch(
-    (async () => {
-      jevCalls += 1
-      return new Response(JSON.stringify(permissionResponse()), { status: 200 })
-    }) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-
-      const allowed = evaluateEvent({ effect: "allow" })
-      await mock.hooks.permission[0]?.(allowed)
-      assert.equal(allowed.effect, "allow")
-      assert.equal(allowed.message, undefined)
-      assert.equal(jevCalls, 0)
-
-      const denied = evaluateEvent({ effect: "deny" })
-      await mock.hooks.permission[0]?.(denied)
-      assert.equal(denied.effect, "deny")
-      assert.equal(denied.message, undefined)
-      assert.equal(jevCalls, 0)
-
-      const unresolved = evaluateEvent()
-      await mock.hooks.permission[0]?.(unresolved)
-      assert.equal(unresolved.effect, "allow")
-      assert.equal(jevCalls, 1)
-    },
-  )
-})
-
-test("v2 permission hook keeps risky commands as ask with a reason", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () =>
-      new Response(JSON.stringify(permissionResponse({ destructive: 0.99 })), {
-        status: 200,
-      })) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-      const event = evaluateEvent({ resources: ["rm -rf /tmp/probe"] })
-      await mock.hooks.permission[0]?.(event)
-      assert.equal(event.effect, "ask")
-      assert.match(String(event.message ?? ""), /risk|approval|confidence/i)
-    },
-  )
-})
-
-test("v2 permission hook leaves the effect untouched when Jev fails", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response("boom", { status: 500 })) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-      const event = evaluateEvent()
-      await mock.hooks.permission[0]?.(event)
-      assert.equal(event.effect, "ask")
-      assert.equal(event.message, undefined)
-    },
-  )
-})
-
-test("v2 prompt hook routes a virtual session to a subscription model with a variant", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-      assert.equal(mock.hooks.prompt.length, 1)
-
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-      assert.equal(mock.switchedModels.length, 1)
-      const switched = mock.switchedModels[0] as {
-        sessionID: string
-        model: { providerID: string; id: string; variant?: string }
-      }
-      assert.equal(switched.sessionID, "ses_1")
-      assert.equal(switched.model.providerID, "my-glm")
-      assert.equal(switched.model.id, "glm-5.3")
-      assert.equal(switched.model.variant, "low")
-    },
-  )
-})
-
-test("v2 prompt hook excludes an API-key openai connection and routes elsewhere", async () => {
-  const mock = mockContext(pluginOptions(), VIRTUAL_MODEL, undefined, {
-    connections: {
-      ...defaultConnections(),
-      openai: { type: "credential", id: "cred_1", label: "key", method: "key" },
-    },
+test("explicitly enabled legacy V2 permission automation runs independently of Auto", async (t) => {
+  const mock = host(MANUAL)
+  const plugin = await mock.start({ decision: { enabled: true, requireAuth: false }, autoMode: { enabled: true } })
+  t.after(() => plugin.stop?.())
+  const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const questions = Object.keys(JSON.parse(String(init.body)).questions)
+    return Response.json({
+      answers: Object.fromEntries(questions.map((key) => [
+        key, { type: "noul", noul: key === "read_only" ? 0.99 : 0.01 },
+      ])),
+    })
   })
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await withTraceLog(async (readTrace) => {
-        await setupRouted(mock)
-        await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-        assert.equal(mock.switchedModels.length, 1)
-        const switched = mock.switchedModels[0] as {
-          model: { providerID: string }
-        }
-        assert.notEqual(switched.model.providerID, "openai")
-        assert.match(readTrace(), /not an OAuth grant/)
-      })
-    },
-  )
-})
-
-test("v2 prompt hook never routes the pay-as-you-go opencode provider", async () => {
-  const mock = mockContext(pluginOptions(), VIRTUAL_MODEL, undefined, {
-    catalog: [
-      hostModel({
-        providerID: "opencode",
-        modelID: "muse-spark-1.3",
-        name: "Muse Spark",
-        cost: [{ input: 0.4, output: 2, cache: { read: 0.1, write: 0 } }],
-      }),
-    ],
-  })
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await withTraceLog(async (readTrace) => {
-        await setupRouted(mock)
-        await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-        assert.deepEqual(mock.switchedModels, [])
-        assert.match(readTrace(), /found no subscription model/)
-      })
-    },
-  )
-})
-
-test("v2 prompt hook steers away from an exhausted subscription pool", async () => {
-  const mock = mockContext(pluginOptions())
-  const ledger = fakeQuotaLedger([{ poolID: "zai", usedPercent: 100 }])
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock, ledger)
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-      assert.equal(mock.switchedModels.length, 1)
-      const switched = mock.switchedModels[0] as {
-        model: { providerID: string; id: string; variant?: string }
-      }
-      assert.equal(switched.model.providerID, "opencode-go")
-      assert.equal(switched.model.id, "glm-5.3-flash")
-      assert.equal(switched.model.variant, "low")
-    },
-  )
-})
-
-test("v2 prompt hook routes on the first prompt while quota is still unknown", async () => {
-  const mock = mockContext(pluginOptions())
-  const ledger = fakeQuotaLedger([], { hangRefresh: true })
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock, ledger)
-      const startedAt = Date.now()
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-      assert.equal(mock.switchedModels.length, 1)
-      const switched = mock.switchedModels[0] as { model: { providerID: string } }
-      assert.equal(switched.model.providerID, "my-glm")
-      assert.ok(Date.now() - startedAt < 5_000, "prompt must not block on the quota binary")
-    },
-  )
-})
-
-test("v2 prompt hook relaxes the quality floor one band when the floor rejects everything", async () => {
-  const mock = mockContext(pluginOptions(), VIRTUAL_MODEL, undefined, {
-    catalog: defaultCatalog().filter(
-      (entry) => (entry as Record<string, unknown>).providerID !== "my-glm",
-    ),
-  })
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("deep")), { status: 200 })) as typeof fetch,
-    async () => {
-      await withTraceLog(async (readTrace) => {
-        await setupRouted(mock)
-        await mock.hooks.prompt[0]?.(promptEvent("refactor the auth architecture"))
-
-        assert.equal(mock.switchedModels.length, 1)
-        const switched = mock.switchedModels[0] as {
-          model: { providerID: string; id: string; variant?: string }
-        }
-        assert.equal(switched.model.providerID, "opencode-go")
-        assert.equal(switched.model.id, "glm-5.3-flash")
-        assert.equal(switched.model.variant, "high")
-        assert.match(readTrace(), /floorRelaxed/)
-      })
-    },
-  )
-})
-
-test("v2 prompt hook still routes with a fallback classification when Jev fails", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response("boom", { status: 500 })) as typeof fetch,
-    async () => {
-      await withTraceLog(async (readTrace) => {
-        await setupRouted(mock)
-        await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-        assert.equal(mock.switchedModels.length, 1)
-        const switched = mock.switchedModels[0] as { model: { providerID: string } }
-        assert.equal(switched.model.providerID, "my-glm")
-        assert.match(readTrace(), /classification failed/)
-      })
-    },
-  )
-})
-
-test("v2 prompt hook routes the agent by domain", async () => {
-  const mock = mockContext(
-    pluginOptions({
-      routing: {
-        models: { referenceCatalog: "/nonexistent/opencode/models.json" },
-        agents: { enabled: true, minimumProbability: 0.85, byDomain: { backend: "backend" } },
-      },
-    }),
-  )
-  await withFetch(
-    (async () =>
-      new Response(JSON.stringify(routeResponse("normal", 0.95, "backend")), {
-        status: 200,
-      })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-      await mock.hooks.prompt[0]?.(promptEvent("migrate the database layer"))
-      assert.deepEqual(mock.switchedAgents, [{ sessionID: "ses_1", agent: "backend" }])
-    },
-  )
-})
-
-test("v2 prompt hook skips routing once the user selects a real model", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("fast")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-
-      await mock.hooks.context[0]?.(
-        contextEvent({ providerID: "p", id: "normal" }),
-      )
-
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-      assert.deepEqual(mock.switchedModels, [])
-    },
-  )
-})
-
-test("v2 prompt hook leaves real-default sessions alone before first dispatch", async () => {
-  const mock = mockContext(pluginOptions(), { providerID: "p", id: "normal" })
-  let jevCalls = 0
-  await withFetch(
-    (async () => {
-      jevCalls += 1
-      return new Response(JSON.stringify(routeResponse("fast")), { status: 200 })
-    }) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-      assert.deepEqual(mock.switchedModels, [])
-      assert.equal(jevCalls, 0)
-    },
-  )
-})
-
-test("v2 context hook detects a manual override and stops routing", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("fast")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-      assert.equal(mock.switchedModels.length, 1)
-      const routed = (mock.switchedModels[0] as { model: Record<string, unknown> }).model
-
-      await mock.hooks.context[0]?.(contextEvent(routed))
-
-      await mock.hooks.context[0]?.(
-        contextEvent({ providerID: "other", id: "model" }),
-      )
-
-      await mock.hooks.prompt[0]?.(promptEvent("another task"))
-      assert.equal(mock.switchedModels.length, 1)
-    },
-  )
-})
-
-test("v2 context hook describes only the skills Jev selected for the task", async () => {
-  // Given
-  const mock = mockContext(pluginOptions(), { providerID: "p", id: "normal" })
-  const codeMode = [
-    "# Code Mode",
-    "",
-    "## Available tools",
-    "",
-    "- opencode (1 tool)",
-    "  - tools.opencode.session_rename({ title: string }): Promise<string>",
-    "",
-    "<available_skills>",
-    "  <skill>",
-    "    <id>pdf</id>",
-    "    <description>Read and edit PDF files.</description>",
-    "  </skill>",
-    "  <skill>",
-    "    <id>docx</id>",
-    "    <description>Create Word documents.</description>",
-    "  </skill>",
-    "</available_skills>",
-  ].join("\n")
-  const event = {
-    ...contextEvent({ providerID: "p", id: "normal" }),
-    system: [{ type: "text", text: codeMode }],
-  }
-
-  // When
-  await withFetch(
-    (async (_url: unknown, init?: { body?: unknown }) => {
-      const body = JSON.parse(String(init?.body)) as { state: { candidates?: Array<{ name: string }> } }
-      const candidates = body.state.candidates
-      if (candidates === undefined) {
-        return new Response(JSON.stringify(routeResponse("fast")), { status: 200 })
-      }
-      const answers = Object.fromEntries(
-        candidates.map((item, index) => [`item_${index}`, { type: "noul", noul: item.name === "pdf" ? 0.9 : 0.05 }]),
-      )
-      return new Response(JSON.stringify({ answers }), { status: 200 })
-    }) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-      await mock.hooks.prompt[0]?.(promptEvent("fill the PDF form"))
-      await mock.hooks.context[0]?.(event)
-    },
-  )
-
-  // Then
-  const narrowed = event.system[0]?.text ?? ""
-  assert.match(narrowed, /<id>pdf<\/id>/)
-  assert.doesNotMatch(narrowed, /<id>docx<\/id>/)
-  assert.match(narrowed, /Other skills are available but not described here: docx\./)
-  assert.match(narrowed, /tools\.opencode\.session_rename/)
-})
-
-test("v2 prompt hook routes a session-level Auto selection before first dispatch", async () => {
-  const mock = mockContext(
-    pluginOptions(),
-    { providerID: "p", id: "normal" },
-    VIRTUAL_MODEL,
-  )
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-      assert.equal(mock.switchedModels.length, 1)
-      const switched = mock.switchedModels[0] as { model: { providerID: string } }
-      assert.ok(
-        ["openai", "opencode-go", "my-glm"].includes(switched.model.providerID),
-        "expected a subscription provider",
-      )
-    },
-  )
-})
-
-test("v2 prompt hook leaves a session-level real selection alone before first dispatch", async () => {
-  const mock = mockContext(
-    pluginOptions(),
-    VIRTUAL_MODEL,
-    { providerID: "p", id: "normal" },
-  )
-  let jevCalls = 0
-  await withFetch(
-    (async () => {
-      jevCalls += 1
-      return new Response(JSON.stringify(routeResponse("fast")), { status: 200 })
-    }) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-      assert.deepEqual(mock.switchedModels, [])
-      assert.equal(jevCalls, 0)
-    },
-  )
-})
-
-test("v2 model selection event stops routing after the user picks a real model", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("fast")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-      assert.equal(mock.switchedModels.length, 1)
-      const routed = (mock.switchedModels[0] as { model: Record<string, unknown> }).model
-
-      await mock.hooks.context[0]?.(contextEvent(routed))
-
-      await mock.emit({
-        type: "session.model.selected",
-        data: {
-          sessionID: "ses_1",
-          model: { providerID: "other", id: "model" },
-        },
-      })
-
-      await mock.hooks.prompt[0]?.(promptEvent("another task"))
-      assert.equal(mock.switchedModels.length, 1)
-    },
-  )
-})
-
-test("v2 model selection event stops routing on a stale virtual mirror", async () => {
-  const mock = mockContext(pluginOptions())
-  let jevCalls = 0
-  await withFetch(
-    (async () => {
-      jevCalls += 1
-      return new Response(JSON.stringify(routeResponse("fast")), { status: 200 })
-    }) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-
-      await mock.hooks.context[0]?.(contextEvent(VIRTUAL_MODEL))
-
-      await mock.emit({
-        type: "session.model.selected",
-        data: {
-          sessionID: "ses_1",
-          model: { providerID: "other", id: "model" },
-        },
-      })
-
-      await mock.hooks.prompt[0]?.(promptEvent("another task"))
-      assert.deepEqual(mock.switchedModels, [])
-      assert.equal(jevCalls, 0)
-    },
-  )
-})
-
-test("v2 model selection event re-arms routing when Auto is picked again", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("fast")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-      assert.equal(mock.switchedModels.length, 1)
-      const routed = (mock.switchedModels[0] as { model: Record<string, unknown> }).model
-
-      await mock.hooks.context[0]?.(contextEvent(routed))
-
-      await mock.emit({
-        type: "session.model.selected",
-        data: {
-          sessionID: "ses_1",
-          model: { providerID: "other", id: "model" },
-        },
-      })
-
-      await mock.hooks.prompt[0]?.(promptEvent("another task"))
-      assert.equal(mock.switchedModels.length, 1)
-
-      await mock.emit({
-        type: "session.model.selected",
-        data: {
-          sessionID: "ses_1",
-          model: VIRTUAL_MODEL,
-        },
-      })
-
-      await mock.hooks.prompt[0]?.(promptEvent("one more task"))
-      assert.equal(mock.switchedModels.length, 2)
-    },
-  )
-})
-
-test("v2 prompt hook never routes a blacklisted provider", async () => {
-  const mock = mockContext(
-    pluginOptions({
-      routing: { models: { referenceCatalog: "/nonexistent/opencode/models.json", exclude: ["my-glm"] } },
-    }),
-  )
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-      assert.equal(mock.switchedModels.length, 1)
-      const switched = mock.switchedModels[0] as { model: { providerID: string } }
-      assert.notEqual(switched.model.providerID, "my-glm")
-    },
-  )
-})
-
-test("v2 prompt hook stops routing to a subscription ai-usagebar no longer reports", async () => {
-  const mock = mockContext(pluginOptions())
-  const ledger = fakeQuotaLedger([], {
-    subscriptions: [{ id: "zai", label: "Z.AI", requireOAuth: false }],
-  })
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock, ledger)
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-
-      const switched = mock.switchedModels.map(
-        (input) => (input as { model: { providerID: string } }).model.providerID,
-      )
-      assert.deepEqual(switched, ["my-glm"])
-    },
-  )
-})
-
-test("v2 step events persist measured model speed", async () => {
-  const mock = mockContext(pluginOptions())
-  await setupRouted(mock)
-
-  await mock.emit({
-    type: "session.step.started",
-    created: 1_000,
-    data: { sessionID: "ses_1", assistantMessageID: "m1", model: { providerID: "my-glm", id: "glm-5.3" } },
-  })
-  await mock.emit({
-    type: "session.step.ended",
-    created: 6_000,
-    data: { sessionID: "ses_1", assistantMessageID: "m1", finish: "stop", tokens: { output: 500, reasoning: 0 } },
-  })
-
-  assert.deepEqual(await mock.ctx.storage.get("routing.speed"), {
-    "my-glm/glm-5.3": { tokensPerSecond: 100, samples: 1 },
-  })
-})
-
-test("v2 retry hook fails over to another subscription and keeps the failed provider out", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response(JSON.stringify(routeResponse("normal")), { status: 200 })) as typeof fetch,
-    async () => {
-      await setupRouted(mock)
-      await mock.hooks.prompt[0]?.(promptEvent("fix the typo"))
-      const first = (mock.switchedModels[0] as { model: { providerID: string; id: string } }).model
-      assert.equal(first.providerID, "my-glm")
-
-      const event = {
-        sessionID: "ses_1",
-        agent: "build",
-        model: { providerID: first.providerID, id: first.id },
-        error: { type: "provider", message: "overloaded", status: 529 },
-        attempt: 1,
-        decision: { retry: false },
-      }
-      await mock.hooks.retry[0]?.(event)
-
-      assert.deepEqual(event.decision, { retry: true, delay: 0 })
-      const second = (mock.switchedModels[1] as { model: { providerID: string } }).model
-      assert.notEqual(second.providerID, "my-glm")
-
-      await mock.hooks.prompt[0]?.(promptEvent("fix another typo"))
-      const third = (mock.switchedModels[2] as { model: { providerID: string } }).model
-      assert.notEqual(third.providerID, "my-glm")
-    },
-  )
+  const permission = { action: "bash", resources: ["git status"], effect: "ask" }
+  await plugin.permissionHooks[0]!(permission)
+  assert.equal(permission.effect, "allow")
+  await plugin.permissionHooks[0]!({ ...permission, effect: "ask" })
+  assert.equal(fetch.mock.callCount(), 1)
+  assert.deepEqual(plugin.providers, [])
 })

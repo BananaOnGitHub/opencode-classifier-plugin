@@ -15,6 +15,8 @@ export interface ModelRef {
 }
 
 export interface DecisionOptions {
+  /** V2 only: allow external classification for separately enabled legacy features. */
+  enabled?: boolean
   endpoint?: string
   model?: string
   apiKey?: string
@@ -25,15 +27,14 @@ export interface DecisionOptions {
 }
 
 /**
- * Zero-config model routing.
- *
- * The router discovers subscription models from the host and picks one from
- * live quota, so no field is required: an empty block is a valid, working
- * configuration.
+ * V2 Auto routing uses an ordered list checked against the live host catalog.
+ * V1 retains the legacy subscription discovery and quota settings.
  */
 export interface ModelRoutingOptions {
   /** Switch for subscription model routing. */
   enabled?: boolean
+  /** V2 only: ordered allowlist of native `provider/model` or `provider/model#variant` refs. */
+  candidates?: string[]
   /** Share of a quota window the router refuses to spend. */
   safetyMargin?: number
   /**
@@ -180,6 +181,7 @@ export interface ResolvedOptions {
   routing: {
     models: {
       enabled: boolean
+      candidates: string[]
       safetyMargin: number
       exclude: string[]
       providerPools: Record<string, string>
@@ -284,9 +286,5 @@ export interface SessionRuntimeState {
   routerActive: boolean
   lastRoutedModel?: ModelRef
   turnModel?: ModelRef
-  /** Last model observed for the session (v2 context hook mirror). */
-  mirrorModel?: ModelRef
-  /** Whether the last model switch was performed by the router. */
-  routedByUs?: boolean
   directives: string[]
 }

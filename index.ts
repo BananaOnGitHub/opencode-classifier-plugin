@@ -7,7 +7,7 @@ export { OpenCodeClassifierPlugin }
 /**
  * Dual OpenCode entrypoint.
  *
- * - V2 (>= 2.0) reads `id` + `setup()` and ignores `server()`.
+ * - V2 (>= 2.5.1) reads `id` + `setup()` and ignores `server()`.
  * - V1 (>= 1.18.29) calls `server()` and ignores `id`/`setup()`.
  */
 export default {

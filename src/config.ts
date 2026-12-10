@@ -72,9 +72,11 @@ function listOr(value: unknown, fallback: readonly string[]): string[] {
  * @throws When `autoMode.thresholds.deny` is below `autoMode.thresholds.riskAsk`,
  * which would silently invert the permission escalation ladder.
  */
-export function resolveOptions(raw: unknown): ResolvedOptions {
+export function resolveOptions(raw: unknown, runtime: "v1" | "v2" = "v1"): ResolvedOptions {
   const source = record(raw) as PluginOptions & Record<string, unknown>
   const decision = record(source.decision)
+  const legacyDefaults = runtime === "v1"
+  const decisionEnabled = legacyDefaults || bool(decision.enabled, false)
   const routing = record(source.routing)
   const routingEnabled = bool(routing.enabled, true)
   const models = record(routing.models)
@@ -98,6 +100,7 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
     debug: bool(source.debug, false),
     logFile: expandHome(str(source.logFile, "")),
     decision: {
+      enabled: decisionEnabled,
       endpoint: str(decision.endpoint, DEFAULT_ENDPOINT),
       model: str(decision.model, DEFAULT_JEV_MODEL),
       apiKey: str(decision.apiKey, ""),
@@ -109,13 +112,14 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
     routing: {
       models: {
         enabled: routingEnabled && bool(models.enabled, true),
+        candidates: stringList(models.candidates),
         safetyMargin: num(models.safetyMargin, 0.1, 0, 0.9),
         exclude: stringList(models.exclude),
         providerPools: stringMap(models.providerPools),
         providerAliases: stringMap(models.providerAliases),
         referenceCatalog: expandHome(str(models.referenceCatalog, defaultReferencePath())),
         quota: {
-          enabled: bool(modelsQuota.enabled, true),
+          enabled: legacyDefaults && bool(modelsQuota.enabled, true),
           binary: str(modelsQuota.binary, DEFAULT_QUOTA_BINARY),
           args: listOr(modelsQuota.args, DEFAULT_QUOTA_ARGS),
           vendorArgs: listOr(modelsQuota.vendorArgs, DEFAULT_VENDOR_ARGS),
@@ -130,13 +134,13 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
         },
       },
       agents: {
-        enabled: routingEnabled && bool(agents.enabled, false),
+        enabled: decisionEnabled && routingEnabled && bool(agents.enabled, false),
         minimumProbability: num(agents.minimumProbability, 0.85, 0, 1),
         byDomain: stringMap(agents.byDomain),
       },
     },
     autoMode: {
-      enabled: bool(autoMode.enabled, true),
+      enabled: decisionEnabled && bool(autoMode.enabled, legacyDefaults),
       onError,
       commandRules: {
         ask: stringList(autoModeCommandRules.ask),
@@ -154,7 +158,7 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
     },
     context: {
       toolOutput: {
-        enabled: contextEnabled && bool(toolOutput.enabled, true),
+        enabled: decisionEnabled && contextEnabled && bool(toolOutput.enabled, legacyDefaults),
         minChars: integer(toolOutput.minChars, 12_000, 1_000, 1_000_000),
         chunkChars: integer(toolOutput.chunkChars, 2_500, 300, 20_000),
         minimumCandidates: integer(toolOutput.minimumCandidates, 6, 2, 64),
@@ -163,7 +167,7 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
         relevantAt: num(toolOutput.relevantAt, 0.52, 0, 1),
       },
       capabilities: {
-        enabled: contextEnabled && bool(capabilities.enabled, true),
+        enabled: decisionEnabled && contextEnabled && bool(capabilities.enabled, legacyDefaults),
         relevantAt: num(capabilities.relevantAt, 0.4, 0, 1),
         alwaysInclude: {
           skills: stringList(capabilitiesAlwaysInclude.skills),
@@ -182,7 +186,10 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
     },
   }
 
-  if (resolved.autoMode.thresholds.deny < resolved.autoMode.thresholds.riskAsk) {
+  if (
+    (legacyDefaults || resolved.autoMode.enabled) &&
+    resolved.autoMode.thresholds.deny < resolved.autoMode.thresholds.riskAsk
+  ) {
     throw new Error(
       "opencode-classifier-plugin: autoMode.thresholds.deny must be >= autoMode.thresholds.riskAsk.",
     )

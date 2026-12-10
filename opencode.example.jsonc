@@ -4,100 +4,16 @@
     {
       "package": "opencode-classifier-plugin",
       "options": {
-        "decision": {
-          "endpoint": "https://opencode.ai/zen/v1/systemone",
-          "model": "jev-1.13-free",
-          "apiKeyEnv": "OPENCODE_API_KEY",
-          "requireAuth": true,
-          "timeoutMs": 8000,
-          "retries": 1
-        },
         "routing": {
-          // Group switch: false turns off model and agent routing together.
-          "enabled": true,
           "models": {
-            // Optional: zero-config subscription routing works with an empty block.
-            "enabled": true
-            // "safetyMargin": 0.10,
-            // "exclude": ["corp-proxy", "zai-coding-plan/*-flash"],
-            // "providerPools": { "my-proxy": "anthropic" },
-            // "providerAliases": { "my-glm": "zai-coding-plan" },
-            // "referenceCatalog": "~/.cache/opencode/models.json",
-            // "quota": {
-            //   "enabled": true,
-            //   "binary": "ai-usagebar",
-            //   "args": ["usage", "--json"],
-            //   "vendorArgs": ["vendors", "--json"],
-            //   "timeoutMs": 8000,
-            //   "refreshSeconds": 120
-            // },
-            // "thresholds": {
-            //   "fastChoice": 0.72,
-            //   "deepChoice": 0.58,
-            //   "deepReasoning": 0.72,
-            //   "highRisk": 0.72
-            // }
-          },
-          "agents": {
-            "enabled": false,
-            "minimumProbability": 0.85,
-            "byDomain": {
-              "frontend": "frontend",
-              "backend": "backend",
-              "database": "database",
-              "security": "security"
-            }
-          }
-        },
-        "autoMode": {
-          "enabled": true,
-          "onError": "ask",
-          "commandRules": {
-            "ask": [
-              "git push *",
-              "npm publish"
-            ],
-            "deny": [
-              "git push --force *"
+            "enabled": true,
+            "candidates": [
+              // Replace these placeholders with model IDs from your OpenCode picker.
+              "openai/your-chatgpt-model",
+              "antigravity-acp/your-agy-model",
+              "github-copilot/your-copilot-model"
             ]
-          },
-          "allowReversibleProjectChanges": true,
-          "denyHighRisk": false,
-          "thresholds": {
-            "autoAllow": 0.8,
-            "projectChange": 0.6,
-            "reversibleAllow": 0.88,
-            "riskAsk": 0.45,
-            "deny": 0.65
           }
-        },
-        "context": {
-          // Group switch: false turns off tool-output filtering and skill/MCP selection together.
-          "enabled": true,
-          "toolOutput": {
-            "enabled": true,
-            "minChars": 12000,
-            "chunkChars": 2500,
-            "minimumCandidates": 6,
-            "maxCandidates": 24,
-            "maxBatches": 4,
-            "relevantAt": 0.52
-          },
-          "capabilities": {
-            "enabled": true,
-            "relevantAt": 0.4,
-            "alwaysInclude": {
-              "skills": [],
-              "namespaces": ["opencode"]
-            }
-          }
-        },
-        "privacy": {
-          "maxStateChars": 24000,
-          "maxPromptChars": 8000,
-          "maxEvidenceChars": 12000,
-          "maxResourceChars": 4000,
-          "includePermissionMetadata": false
         }
       }
     }

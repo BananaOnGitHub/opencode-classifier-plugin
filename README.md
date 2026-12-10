@@ -1,17 +1,40 @@
 # opencode-classifier-plugin
 
-Jev/System One classifier layer for **OpenCode V2 (>= 2.0)** with a
-compatibility implementation for **OpenCode 1.18 (>= 1.18.29)**.
+## Auto routing for OpenCode V2
 
-The plugin provides:
+On **OpenCode 2.5.1+**, configure an ordered model list in
+[`opencode.example.jsonc`](opencode.example.jsonc). For a local checkout, use
+`"package": "./path/to/opencode-classifier-plugin"` relative to the project
+configuration file. Replace the example model IDs with those in your model
+picker. Each entry is `provider/model` or `provider/model#variant`.
 
-- a selectable **jev model router / Auto (Jev)** model in `/models`;
-- zero-config subscription model routing driven by live quota;
-- Jev-based permission Auto Mode;
-- agent routing;
-- large tool-output context filtering;
-- skill and MCP selection: only what Jev picks for the task is described to
-  the model (V2).
+Select **Model Router → Auto** in the picker. Auto keeps its current model
+while it is eligible, then picks the first eligible model in the list. It
+checks model availability and variants against OpenCode's live catalog on
+each routed prompt and uses OpenCode's native model switch in the same session.
+The picker shows the model doing the work; Auto stays active across turns and
+backend restarts. Pick another model or variant to leave Auto. Use `/auto-off`
+to keep the exact model and variant already in use, or pick **Auto** again to
+resume routing.
+
+Configure only models covered by your subscription. Auto accepts `openai`
+and `github-copilot` with active OAuth sign-ins, and `antigravity-acp` from the
+official ACP bridge. The bridge owns its login; if it is configured to use a
+metered API key or Agent Platform, leave it out of your Auto list. OAuth
+connection metadata does not establish a provider's allowance or overage
+settings.
+
+Auto requires no classifier credential and makes no quota requests. It has no
+cross-provider retries after inference starts. Permission automation, agent
+routing and context filtering are off by default on V2. To use one of those
+legacy features, set `decision.enabled: true` and explicitly enable that
+feature. Auto can be disabled independently with `routing.models.enabled: false`.
+
+## Legacy Jev routing for OpenCode 1.18
+
+The following model-routing settings and examples cover the compatibility
+adapter for **OpenCode 1.18 (>= 1.18.29)**. The Jev settings also apply to the
+optional V2 features described above.
 
 ## Features and switches
 
@@ -19,13 +42,13 @@ Every feature is on or off from the plugin options. Related features share a
 group; the group switch turns all of them off, and each feature keeps its own
 switch.
 
-| Group | Feature | Switch | Default |
+| Group | Feature | Switch | V1 default |
 |---|---|---|---|
-| `routing` | Subscription model routing (Auto (Jev), quota, failover) | `routing.models.enabled` | on |
+| `routing` | Subscription model routing (Auto (Jev), quota) | `routing.models.enabled` | on |
 | `routing` | Agent routing by domain | `routing.agents.enabled` | off |
 | `autoMode` | Permission Auto Mode | `autoMode.enabled` | on |
 | `context` | Large tool-output filtering | `context.toolOutput.enabled` | on |
-| `context` | Skill and MCP selection (V2) | `context.capabilities.enabled` | on |
+| `context` | Skill and MCP selection (V2 only) | `context.capabilities.enabled` | unavailable |
 
 `routing.enabled` and `context.enabled` are the group switches (default on).
 Debug logging is separate: see [Debug log](#debug-log).
@@ -45,7 +68,7 @@ turns everything off.
 One package serves both runtimes from a single default export:
 
 ```text
-V2 (>= 2.0):  id + setup()   via @opencode/plugin
+V2 (>= 2.5.1):  id + setup()   via @opencode/plugin
 V1 (>= 1.18.29): server()    via @opencode-ai/plugin
 ```
 
@@ -105,8 +128,6 @@ saved user turn uses real model
         v
 OpenCode agent loop runs real model
 ```
-
-On V2 the same decision is applied per prompt through the native `session.switchModel`.
 
 OpenCode 1.18 has one UI limitation: after the routed user message is saved, the TUI restores its visible picker from that message and therefore displays the real routed model rather than `jev-model-router/auto`.
 
@@ -192,10 +213,6 @@ speed. They come from, in order of precedence:
    priced by its own ID can be derived as `advanced`; models older than about
    18 months drop one tier. `-highspeed`/`-turbo`/`-fast` serving tiers inherit
    their base model's price.
-3. **Measured speed** replaces the static speed estimate of both: on V2 the
-   plugin times every `session.step.started`/`session.step.ended` pair, keeps a
-   moving tokens-per-second average per model, and persists it in the plugin's
-   storage. Until five turns are measured the name-based prior is blended in.
 
 Older releases of a model line are not curated and are never routed while a
 newer release is available from any provider (`src/routing/supersede.ts`):
@@ -204,22 +221,6 @@ if the newer model disappears.
 
 Plan terms (allowances, quota windows) are not curated: every plan is compared
 through the percentage pressure its live quota reports.
-
-## Failover
-
-When a model the router chose fails mid-turn, OpenCode V2 asks plugins whether
-to retry (`session.hook("retry")`). The router then:
-
-1. puts the failed provider on a 10-minute cooldown, during which no routing
-   decision — failover or next prompt — picks it;
-2. routes the same task again without it;
-3. switches the session to the new model and answers `retry: true` with no
-   delay. The host reloads the session model before retrying, so the retry runs
-   on the new model and the user's message is not duplicated.
-
-Failures on a model the user picked by hand, user aborts, and failures with no
-alternative left keep the host's own retry decision. V1 has no retry hook, so
-failover is V2 only.
 
 ## Quality floor and reasoning effort
 
@@ -319,29 +320,8 @@ After publishing:
 }
 ```
 
-OpenCode 1.18 uses the **singular** `plugin` field. OpenCode V2 uses the
-**plural** `plugins` field with `{ "package", "options" }` objects:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    {
-      "package": "opencode-classifier-plugin",
-      "options": {}
-    }
-  ]
-}
-```
-
-No routing configuration is required; supply options only to tune the router or
-the other features.
-
-A V2 example is provided in:
-
-```text
-opencode.example.jsonc
-```
+OpenCode 1.18 uses the **singular** `plugin` field. For V2, use the
+[Auto routing configuration above](#auto-routing-for-opencode-v2).
 
 Plugin entries may be strings or `[package, options]` tuples. This plugin uses the tuple form because its policy configuration is supplied as plugin options.
 
@@ -699,7 +679,7 @@ npm run check
 npm run pack:check
 ```
 
-For local OpenCode testing, use a file plugin reference:
+For a local OpenCode 1.18 smoke test, use a file plugin reference:
 
 ```json
 {
@@ -753,6 +733,7 @@ opencode-classifier-plugin/
 ├── src/
 │   ├── v1.ts
 │   ├── v2.ts
+│   ├── v2-auto.ts
 │   ├── v2-discovery.ts
 │   ├── v2-route.ts
 │   ├── v2-failover.ts
@@ -812,16 +793,15 @@ opencode-classifier-plugin/
 
 ## Compatibility notes
 
-- Target runtimes: OpenCode **V2 (>= 2.0.15, verified)** and OpenCode
+- Target runtimes: OpenCode **V2 (>= 2.5.1)** and OpenCode
   **V1 (>= 1.18.29)**. Older V1 releases expect function exports instead of
   the `{ id, setup(), server() }` object form.
 - Plugin APIs: `@opencode/plugin` (V2) and `@opencode-ai/plugin` (V1 types).
 - On V2, permission evaluation runs **before** any prompt is published, so an
   allowed action never flashes a permission dialog first.
-- On V2, routing is per prompt through native `switchModel`; there is no
-  sticky workaround. A manually selected model is respected: the router only
-  engages for the virtual `Auto (Jev)` model (or the global default when it
-  is the virtual model and no dispatch has been observed yet).
+- V2 Auto engages after an explicit session selection. Use the picker to turn
+  it on; a model configured only as an implicit global or agent default
+  does not activate routing.
 - Permission decisions are cached for 45 seconds per exact action+resources
   after an unresolved `ask` is classified.
 - The model router is selectable in the normal `/models` UI.

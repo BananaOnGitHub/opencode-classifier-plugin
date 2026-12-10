@@ -23,7 +23,7 @@ test("published entrypoint declares a dual V1/V2 export", async () => {
   assert.match(source, /server:\s*OpenCodeClassifierPlugin/)
 })
 
-test("package manifest targets the classic OpenCode plugin API", async () => {
+test("package manifest declares both OpenCode plugin APIs", async () => {
   const manifest = JSON.parse(
     await readFile(new URL("../package.json", import.meta.url), "utf8"),
   )
@@ -31,7 +31,7 @@ test("package manifest targets the classic OpenCode plugin API", async () => {
   assert.equal(manifest.name, "opencode-classifier-plugin")
   assert.equal(manifest.type, "module")
   assert.equal(manifest.exports["."], "./index.ts")
-  assert.equal(manifest.dependencies["@opencode/plugin"], "^2.0.15")
+  assert.equal(manifest.dependencies["@opencode/plugin"], "^2.5.1")
   assert.equal(manifest.devDependencies["@opencode-ai/plugin"], "1.18.32")
   assert.equal(manifest.prepublishOnly, undefined)
   assert.equal(
@@ -206,10 +206,13 @@ test("opencode.example.jsonc uses the V2 plugins object shape", async () => {
 
   const options = config.plugins[0].options as Record<string, unknown>
   assert.equal("router" in options, false)
-  assert.equal((options.routing as Record<string, unknown>).enabled, true)
-
-  const resolved = resolveOptions(options)
+  const resolved = resolveOptions(options, "v2")
   assert.equal(resolved.routing.models.enabled, true)
-  assert.equal(resolved.autoMode.enabled, true)
-  assert.equal(resolved.decision.model, "jev-1.13-free")
+  assert.equal(resolved.routing.models.candidates.length, 3)
+  assert.equal(resolved.routing.models.quota.enabled, false)
+  assert.equal(resolved.routing.agents.enabled, false)
+  assert.equal(resolved.autoMode.enabled, false)
+  assert.equal(resolved.context.toolOutput.enabled, false)
+  assert.equal(resolved.context.capabilities.enabled, false)
+  assert.equal(resolved.decision.enabled, false)
 })

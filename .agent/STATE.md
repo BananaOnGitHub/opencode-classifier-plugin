@@ -1,0 +1,103 @@
+# .agent/STATE.md
+
+Last updated: 2026-12-10
+Current phase: Phase 1 complete. Await explicit approval for Phase 2.
+
+## Phase 1 — Delivered
+
+- `src/v2-auto.ts` registers **Model Router → Auto** using the existing `jev-model-router/auto` ref. The enabled virtual provider has no endpoint or driver. OpenCode 2.5.1's AISDK resolver rejects a missing SDK before dispatch if the marker is invoked directly.
+- `routing.models.candidates` is an ordered list of explicit `provider/model[#variant]` refs. Each routed admission checks the live catalog using the picker-facing `id`, not the wire `modelID`. Keep the current eligible ref (including variant), otherwise pick the first eligible ref. Missing, disabled, deprecated, non-chat and excluded entries and unavailable configured variants are skipped. No eligible candidate fails the admission.
+- Native provider gates: active OAuth connection metadata for `openai` and `github-copilot`; `antigravity-acp` models must come from the `aisdk:antigravity-acp` bridge, with no credential lookup. The selected ACP runtime owns its authentication. Include ACP in Auto only when using the subscription login. Active OAuth does not prove allowance or rule out subscription overage. Auto does not inspect secrets or fetch quota.
+- `ctx.session.switchModel` applies the target on the existing session before admission. `ctx.storage` holds the last successful Auto route and the host selection timestamp per session. Prompt admission checks the host model against persisted ownership on every turn and rechecks it before applying a switch. Native selection events and session deletion clear state; `/auto-off` clears state without changing the model or submitting a prompt. Sessions with no explicit model and child sessions do not enter Auto.
+- The picker shows the routed model, not the Auto marker. Host `switchModel` emits no event for an exact same-model/variant selection, so use `/auto-off` in that case. A changed model/variant is recognized across restart, while an away-and-back sequence completed entirely without the plugin observing it is indistinguishable from an unchanged selection. A crash between the native switch and plugin storage write can leave the new model in manual mode; reselect Auto to re-arm it. The native switch has no compare-and-set parameter and applies to the session; busy/queued turn behavior still needs a real-host check.
+- Phase 1 registers no router retry, permission, context, or agent hook by default. Optional upstream V2 features require `decision.enabled: true` **and** their own feature switches. Auto never uses the Jev or `ai-usagebar` path even with legacy options present. The V1 adapter retains its original behavior. `README.md` and `opencode.example.jsonc` describe the V2 configuration.
+- API verification at `anomalyco/opencode` tag `v2.5.1` (`d98c6c183c72d0f9aa66108721b2a27c04936df2`): `packages/core/src/session/session.ts` (native switch/no-op), `packages/core/src/session/projector.ts` (projection and `time.updated`), `packages/core/src/session/prompt.ts` (pre-admission hook), `packages/core/src/session/runner/model.ts` (same-provider resolve guard), `packages/core/src/aisdk.ts` (no SDK, no dispatch), and `packages/schema/src/connection.ts` (public connection metadata). The package and lockfile now target `@opencode/plugin` 2.5.1.
+
+### Phase 1 validation
+
+- Shell available in this session. Baseline `npm run check`: 199 tests passed before edits. Current `npm run check`: typecheck plus 188 tests passed. The V2 adapter suite now exercises the isolated deterministic path instead of the upstream Jev/quota path; V1 and pure classifier/quota/scoring/retry suites still run.
+- V2 mocked host checks cover registration, multiple turns, persisted state across plugin teardown/reload, cross-provider switching in one session, unchanged prompt contents, manual variant override, away-and-back selection, `/auto-off`, concurrent admissions, ACP without OAuth, unsupported candidates, no-route and failed-switch behavior, and deleted sessions. Typechecking uses the installed 2.5.1 plugin package. The dual entrypoint imports successfully; `npm run pack:check` and `git diff --check` pass.
+- No live inference, provider quota reads, global OpenCode config changes, or changes to the installed Quota or ACP plugins. The mock history assertion covers the router's use of one session and unchanged admissions. Native rendering, ACP context handoff, busy/queued prompts, and restart behavior in the actual Desktop/WSL2 backend remain for an authorized integration run.
+
+## Investigation Summary & Architectural Decisions
+
+### 1. Adaptation vs. Fresh Implementation
+- **Decision**: Adapt `opencode-classifier-plugin` (MIT) rather than building from scratch.
+- **Rationale**:
+  - Existing V2 adapter (`src/v2.ts`), `ctx.provider.transform` virtual Auto provider, `session.hook("prompt" | "context" | "retry")`, `ctx.storage` persistence pattern (`src/v2-speed.ts`), and pure `src/routing/` modules (`contracts.ts`, `catalog.ts`, `pace.ts`, `select.ts`, `exclude.ts`, `health.ts`, `speed.ts`) provide strong foundations and `node:test` coverage.
+  - Reference patterns to incorporate:
+    - `231self/model-router` (Apache-2.0): cache-aware session stickiness / switch-threshold hysteresis, persisted pin state, structured routing diagnostics.
+    - `llucax/opencode-model-routing` (MIT): `opencode-quota` JSON consumption and calendar-month / window duration handling.
+
+### 2. OpenCode v2 Runtime Findings (Verified in `@opencode/plugin` 2.2.5 & `anomalyco/opencode` `dev`)
+- `ctx.session.switchModel({ sessionID, model })` is the required mechanism for cross-provider switching; `experimental.model.resolve` rejects cross-provider changes with `ModelUnavailableError`.
+- `session.hook("prompt")` executes in `SessionPrompt.prepare` before message admission and before `SessionRunnerModel.resolve`.
+- `PluginHooks.trigger` runs `retry` hooks sequentially in registration order; `entry.options.providerID` is matched against the failing `event.model.providerID`.
+- `switchModel` updates `session.model` and emits `session.model.selected`, which updates the UI picker to the real routed model. Thus, Auto retention requires tracking `routedByUs` + `turnModel` (and persisting via `ctx.storage` so restarts do not lose Auto mode).
+
+### 3. OpenCode Quota Integration Findings (Verified in `/home/bananas/Agent-Stuff/opencode-quota`)
+- `opencode-quota` writes schema `version: 3` JSON to `$XDG_CACHE_HOME/opencode/quota-export.json` (default `~/.cache/opencode/quota-export.json`, configurable via `system.exportPath` in `opencode-quota/settings.jsonc`) whenever `system.exportFile` is enabled.
+- **Key finding**: Native-runtime quota rows (`providers.openai` via Codex app-server, `providers["google-agy"]` via Antigravity CLI, both `acquisitionMethod: "local_cli"`) are held in memory by the server plugin and **are included in `quota-export.json`**, whereas `opencode-quota show --json` omits them. Reading `quota-export.json` avoids both subprocess overhead and redundant polling.
+- **Provider ID mapping**:
+  - `openai` -> runtime IDs `["openai", "chatgpt", "codex"]`
+  - `google-agy` -> runtime IDs `["google-agy", "opencode-agy-auth", "google-agy-auth", "antigravity-acp"]` (token matching in current `subscriptions.ts` would fail to match `antigravity-acp` to `google-agy`).
+  - `copilot` -> runtime IDs `["copilot", "github-copilot", "copilot-chat", "github-copilot-chat"]`
+  - `openrouter` -> runtime ID `["openrouter"]` (budget/spend, not a quota-window subscription).
+- **Model-scoped windows**: `google-agy` emits separate model-family windows (`gemini.five_hour`, `gemini.weekly`, `claude_gpt.five_hour`, `claude_gpt.weekly`). `scopePoolToModel` must scope `google-agy` models by family so exhaustion in one family does not block the other.
+- **OpenAI ChatGPT vs Codex auth caveat**: Treat `providers.openai` Codex-reported quota defensively (configurable reserves, non-fatal fallback if absent/stale/unmapped).
+
+### 4. Antigravity ACP Constraints (Verified in `AnotiaWang/opencode-antigravity-acp`)
+- Registers provider `antigravity-acp` with `package: "aisdk:antigravity-acp"`, `time: { released: 0 }`, `cost: []`, and `variants` (`{ id }`).
+- Already handles cross-model context handoff in `session.hook("context")` (`sanitizeForAcpModel` / `sanitizeForNonAcpModel`) and clears `input.system = []` for ACP requests.
+- Does NOT store an OAuth credential under `ctx.integration.connection.active("antigravity-acp")`; `v2-discovery.ts` OAuth gate must allow `antigravity-acp` (and verify actual connection type for `openai` / `github-copilot`).
+- Switching into/out of `antigravity-acp` tears down/rebuilds native context (`clearCompletedAcpTurn`), reinforcing the need for session stickiness in Phase 3.
+
+### 5. Isolation of Unrelated Features & Privacy
+- `src/config.ts` currently defaults `autoMode.enabled: true`, `context.enabled: true` (`toolOutput` + `capabilities`), and `decision.endpoint: "https://opencode.ai/zen/v1/systemone"`.
+- Plan: Default `autoMode.enabled`, `context.enabled`, `context.toolOutput.enabled`, `context.capabilities.enabled`, and `routing.agents.enabled` to `false`; gate hook registration on those flags; make external Jev/System One classification strictly opt-in.
+
+## Concrete Implementation Plan
+
+### Phase 1 — Minimal Routing Integration (original plan; see results above)
+- **Files**: `src/config.ts`, `src/types.ts`, `src/v2.ts`, `src/v2-route.ts`, `src/v2-discovery.ts`, `src/runtime.ts`, new `src/v2-session-store.ts` (or in `src/runtime.ts`), tests in `test/`.
+- **Tasks**:
+  1. Flip `autoMode.enabled` and `context.*` defaults to `false`; guard permission/context/agent hook registration accordingly.
+  2. Rename/support clean Auto provider/model config (preserving backwards-compatible `jev-model-router/auto` or configurable virtual provider/model ID).
+  3. Persist per-session Auto state (`routedByUs`, `turnModel`, `lastRoutedModel`) in `ctx.storage` so Auto survives restarts and manual overrides clear it reliably.
+  4. Implement deterministic Phase 1 routing among explicitly configured/discovered `openai`, `antigravity-acp`, and `github-copilot` models (no Jev call, no intelligent scoring yet).
+  5. Bypass OAuth credential check for `antigravity-acp` and handle ChatGPT/Copilot connection shapes cleanly.
+  6. Add unit/integration tests mocking V2 `Plugin.Context`.
+
+### Phase 2 — Quota Integration
+- **Files**: `src/quota/opencode-quota.ts` (new), `src/quota/ledger.ts` (adapt/replace `usagebar.ts` dependency), `src/routing/subscriptions.ts`, `src/routing/contracts.ts`, `src/routing/pace.ts`, `src/v2-discovery.ts`, `test/quota.test.ts`.
+- **Tasks**:
+  1. Implement `QuotaExport` v3 reader for `quota-export.json` (respecting `XDG_CACHE_HOME` and optional `system.exportPath` in `opencode-quota/settings.jsonc`).
+  2. Map `openai`, `google-agy`, and `copilot` export entries into `QuotaPoolState` / `QuotaWindow`, handling `percentRemaining` (< 0 clamped safely), `resetAt` (Unix seconds -> ISO), `windowDurationMinutes`, `status` (`ok`/`partial`/`error`/`unavailable`), and cache age / staleness (`cacheAgeSeconds`, `fetchedAt`).
+  3. Extend `scopePoolToModel` for `google-agy` model families (`gemini` vs `claude_gpt`).
+  4. Enforce configurable quota reserves (`safetyMargin`) and deterministic quota-aware selection with recorded/mocked quota fixtures.
+
+### Phase 3 — Intelligent Selection
+- **Files**: `src/classifier.ts`, `src/routing/curated-models.ts`, `src/routing/derive.ts`, `src/routing/select.ts`, `src/routing/stickiness.ts` (new), `src/v2.ts`, tests.
+- **Tasks**:
+  1. Implement local deterministic/heuristic task classifier (complexity, reasoning effort, context size, tool/vision needs, code/research signals) as the default; keep external classification strictly opt-in.
+  2. Update model capability profiles / aliases for real OpenAI, Antigravity ACP, and Copilot model IDs (handling `time.released = 0` on ACP models).
+  3. Add session stickiness / cache-aware switch threshold (hysteresis) so the router avoids needless cross-provider/cross-model thrashing unless capability, context, or quota pressure justifies switching.
+  4. Score candidates using task fit, reasoning effort, context capacity, pace-adjusted quota pressure relative to reset time, and stickiness bonus.
+
+### Phase 4 — Fallback & Spending Controls
+- **Files**: `src/config.ts`, `src/v2-failover.ts`, `src/routing/health.ts`, `src/routing/fallback.ts` (new), `src/routing/select.ts`, tests.
+- **Tasks**:
+  1. Add optional free-model fallback (e.g., OpenCode native free models / `:free` models) and strictly opt-in metered OpenRouter fallback (disabled by default).
+  2. Implement conservative budget/spending-cap enforcement using `opencode-quota`'s `openrouter` key row (fail closed if budget/spend cannot be verified).
+  3. Improve cooldowns (per-model / per-quota-pool vs provider-wide) and bound failover retries per turn (`attempt` cap, visited-model exclusion) to prevent retry loops and recursive Auto routing.
+
+### Phase 5 — Validation & Delivery
+- **Files**: `README.md`, `opencode.example.jsonc`, diagnostics/commands (e.g. `/auto-status` or `/router-explain`), integration tests.
+- **Tasks**:
+  1. Add human-readable routing diagnostics explaining why a model was selected, retained (sticky), skipped, or rejected.
+  2. Full regression & integration suite (`npm run check`, `npm run pack:check`).
+  3. Live validation on user's OpenCode Desktop 2.5.1 + WSL2 backend (with user approval).
+
+## Validation Results & Known Environment Constraints
+- **Phase 0**: No code changes made; no tests executed.
+- **Phase 0 environment note**: The Antigravity CLI sandbox could not spawn a shell. Phase 1 validated with the OpenCode shell.
