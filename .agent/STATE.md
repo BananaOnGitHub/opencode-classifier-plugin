@@ -1,7 +1,22 @@
 # .agent/STATE.md
 
 Last updated: 2026-12-10
-Current phase: Phase 4 complete. Await explicit approval for Phase 5.
+Current phase: Phase 5 complete. Awaiting user review before any live validation or global config changes.
+
+## Phase 5 — Delivered
+
+- **Mandatory single-request spending authorization (`src/routing/authorization.ts`, `src/v2-auto.ts`)**: Subscription models (verified OAuth/ACP + Phase 2 quota) and verified free models (`classifyFreeModel`) may route automatically. Any potentially billable provider/model (`isPotentiallyBillable`) requires explicit per-request confirmation via OpenCode 2.5.1's `ctx.session.form.create` + `form.replied` / `form.cancelled` events before dispatch, presenting proposed provider/model, estimated cost, remaining budget, and fallback reason with `default: false`. Approval defaults to denied when absent, cancelled, declined, timed out, or if `ctx.session.form` is unavailable, is never persisted across turns, and stops automatic routing so manual model selection is required.
+- **User-facing diagnostics & dry-run (`src/v2-diagnostics.ts`, `src/v2-auto.ts`)**: Added `/auto-status`, `/router-explain`, and `/router-dry-run` commands (alongside `/auto-off`), emitting readable Markdown notices via `ctx.session.synthetic(..., { resume: false })` and structured traces without initiating inference turns, modifying `session.model`, reserving spending, or polling providers.
+- **Abnormal termination reservation recovery & privacy review (`src/routing/spending.ts`, `src/v2-auto.ts`)**: Added `spending.releaseSession(sessionID)` called on prompt admission, `/auto-off`, and `session.deleted`, complementing TTL pruning for crashed turns. Audited V2 Auto modules: zero `connection.resolve` calls, zero `apiKey` reads, zero raw prompt persistence in `ctx.storage` or trace logs, and all external classification (`decision.enabled`), paid fallback, spending, and unrelated automations (`autoMode`, `context.*`, `routing.agents`) remain disabled by default.
+- **Installation, configuration, & live validation docs (`README.md`, `opencode.example.jsonc`)**: Documented WSL2 backend + standalone Windows Desktop installation (confirming Desktop's remote GUI-plugin limitation is not a prerequisite since the router runs server-side via native V2 primitives), OpenCode Quota `system.exportFile: true` setup, ready-to-use `discover: true` + `fallback.free.enabled: true` + `fallback.openrouter.enabled: false` configuration, and a minimal low-impact live validation sequence.
+
+### Phase 5 validation & upstream diff review
+
+- `npm run check`: TypeScript passes; **228 tests passed, 0 failed** (including `test/phase5.test.ts` covering mandatory authorization, non-OpenRouter billable denial, single-request approval non-persistence, `/auto-status`, `/router-explain`, `/router-dry-run`, no prompt leakage, and default-disabled flags).
+- `npm_config_cache=/tmp/npm-cache npm run pack:check`: passes (`opencode-classifier-plugin-1.1.0.tgz`, 50 files, excluding `test/`).
+- `git diff --check`: passes.
+- Upstream diff (`git diff --stat origin/HEAD`): 29 files changed vs upstream (`67160cd`), isolating V1 legacy behavior while replacing V2 with native OpenCode 2.5.1 Auto routing, Quota v3 integration, local classification, quota pacing, stickiness/ACP friction, tiered fallback, spending controls, and per-request metered authorization.
+- No live inference requests, API charges, global OpenCode configuration edits, package publications, pushes, or PRs were performed.
 
 ## Phase 4 — Delivered
 

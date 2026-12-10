@@ -12,6 +12,7 @@ import { JevClient } from "./jev.ts"
 import { createExportQuotaLedger, quotaForModel, readQuotaExport } from "./quota/opencode-export.ts"
 import type { ModelQuotaSnapshot, QuotaExportOptions } from "./quota/opencode-export.ts"
 import { TIER_ORDER, type CapabilityTier, type CatalogModel, type QuotaLedger, type RoutableModel, type RoutingDecision, type TaskRequirements } from "./routing/contracts.ts"
+import { isPotentiallyBillable, requestMeteredAuthorization } from "./routing/authorization.ts"
 import { compileExclusions } from "./routing/exclude.ts"
 import { discoverFallbackCandidates, type FallbackCandidate } from "./routing/fallback.ts"
 import { createProviderHealth, type ProviderHealth } from "./routing/health.ts"
@@ -23,6 +24,17 @@ import { createSpendingController, estimateFallbackRequestCostUsd, type Spending
 import { createSpeedTracker } from "./routing/speed.ts"
 import type { Trace } from "./trace.ts"
 import type { ModelRef, ResolvedOptions } from "./types.ts"
+import {
+  determineAutoMode,
+  emitDiagnosticNotice,
+  formatAutoStatusReport,
+  formatDryRunReport,
+  formatRouterExplainReport,
+  readSpendingSummary,
+  summarizeQuotaSnapshot,
+  type AutoStatusSnapshot,
+  type DryRunResult,
+} from "./v2-diagnostics.ts"
 import { createFailoverHook, hasCurrentTurnSideEffects, type RetryEvent } from "./v2-failover.ts"
 import { createStepSpeedObserver, SPEED_STORAGE_KEY } from "./v2-speed.ts"
 
@@ -125,7 +137,108 @@ export async function setupAutoRouting(
           throw new Error("Select a real model in the model picker to leave Auto.")
         }
         turnFailover.delete(sessionID)
+        activeReservations.delete(sessionID)
+        await spending.releaseSession(sessionID)
         await ctx.storage.remove(stateKey(sessionID))
+      }),
+    })
+    editor.add({
+      name: "auto-status",
+      description: "Inspect Auto routing status, candidate quotas, cooldowns, and fallback settings",
+      execute: ({ sessionID }) => inSession(sessionID, async () => {
+        const snapshot = await collectAutoStatus({
+          ctx,
+          sessionID,
+          options,
+          parsedCandidates,
+          supportedProviders,
+          isExcluded,
+          health,
+          spending,
+        })
+        await emitDiagnosticNotice(
+          ctx,
+          sessionID,
+          "Model Router — Auto Status",
+          formatAutoStatusReport(snapshot),
+          trace,
+        )
+      }),
+    })
+    editor.add({
+      name: "router-explain",
+      description: "Explain the most recent Auto model routing decision for this session",
+      execute: ({ sessionID }) => inSession(sessionID, async () => {
+        const persisted = await ctx.storage.get(stateKey(sessionID)).then(readRoute, () => undefined)
+        const report = formatRouterExplainReport(persisted?.lastDecision ?? null)
+        await emitDiagnosticNotice(
+          ctx,
+          sessionID,
+          "Model Router — Decision Explanation",
+          report,
+          trace,
+        )
+      }),
+    })
+    editor.add({
+      name: "router-dry-run",
+      description: "Evaluate Auto routing for a prompt without switching models or calling inference",
+      execute: ({ sessionID, prompt }) => inSession(sessionID, async () => {
+        const sampleText = prompt?.text?.trim() || "Review src/index.ts and fix any bugs"
+        const session = await ctx.session.get({ sessionID })
+        const selected = session.model ? normalizeRef(session.model) : undefined
+        const persisted = await ctx.storage.get(stateKey(sessionID)).then(readRoute, () => undefined)
+        const isAutoOwned = Boolean(
+          selected &&
+            (sameModelRef(selected, AUTO_MODEL) || (persisted && sameModelRef(selected, persisted.model))),
+        )
+        const incumbent = isAutoOwned && selected && !sameModelRef(selected, AUTO_MODEL) ? selected : undefined
+        const requirements = await classifyPrompt(
+          ctx,
+          sessionID,
+          session,
+          { prompt: { ...prompt, text: sampleText } },
+          options,
+          fullOptions,
+          trace,
+        )
+        const result = await selectTarget({
+          ctx,
+          options,
+          parsedCandidates,
+          supportedProviders,
+          isExcluded,
+          loadReference,
+          speed,
+          health,
+          spending,
+          requirements,
+          ...(incumbent ? { incumbent } : {}),
+          dryRun: true,
+          trace,
+          sessionID,
+        })
+        const dryRun: DryRunResult = result
+          ? {
+              target: result.target,
+              tier: result.tier,
+              requiresMeteredAuthorization: result.requiresMeteredAuthorization,
+              explanation: result.explanation,
+            }
+          : {
+              target: null,
+              tier: "none",
+              requiresMeteredAuthorization: false,
+              explanation: null,
+              error: "no eligible candidate found",
+            }
+        await emitDiagnosticNotice(
+          ctx,
+          sessionID,
+          "Model Router — Dry Run",
+          formatDryRunReport(sampleText, dryRun),
+          trace,
+        )
       }),
     })
   })
@@ -153,12 +266,12 @@ export async function setupAutoRouting(
       }
     }
 
-    // Release any lingering reservation on a fresh prompt for this session.
+    // Release any lingering reservations for this session (including after abnormal termination).
     const previousReservation = activeReservations.get(sessionID)
     if (previousReservation) {
       activeReservations.delete(sessionID)
-      await spending.release(previousReservation.reservationID)
     }
+    await spending.releaseSession(sessionID)
 
     const requirements = await classifyPrompt(ctx, sessionID, session, promptEvent, options, fullOptions, trace)
     turnFailover.set(sessionID, { visited: new Set(), attempts: 0, lastRequirements: requirements })
@@ -176,6 +289,7 @@ export async function setupAutoRouting(
       spending,
       requirements,
       ...(incumbent ? { incumbent } : {}),
+      signal: controller.signal,
       trace,
       sessionID,
     })
@@ -289,6 +403,7 @@ export async function setupAutoRouting(
           spending,
           requirements,
           ...(state?.visited ? { visitedModels: state.visited } : {}),
+          signal: controller.signal,
           trace,
           sessionID,
         })
@@ -392,11 +507,8 @@ export async function setupAutoRouting(
           await inSession(sessionID, async () => {
             if (event.type === "session.deleted") {
               turnFailover.delete(sessionID)
-              const active = activeReservations.get(sessionID)
-              if (active) {
-                activeReservations.delete(sessionID)
-                await spending.release(active.reservationID)
-              }
+              activeReservations.delete(sessionID)
+              await spending.releaseSession(sessionID)
             }
             const key = stateKey(sessionID)
             const route = readRoute(await ctx.storage.get(key))
@@ -576,8 +688,18 @@ interface SelectTargetInput {
   readonly requirements: TaskRequirements
   readonly incumbent?: ModelRef
   readonly visitedModels?: ReadonlySet<string>
+  readonly dryRun?: boolean
+  readonly signal?: AbortSignal
   readonly trace: Trace
   readonly sessionID: string
+}
+
+interface SelectTargetOutput {
+  readonly target: ModelRef
+  readonly tier: "subscription" | "free" | "openrouter"
+  readonly requiresMeteredAuthorization: boolean
+  readonly explanation: RoutingExplanation
+  readonly reservationID?: string
 }
 
 type CatalogEntry = {
@@ -591,8 +713,8 @@ type CatalogEntry = {
 
 async function selectTarget(
   input: SelectTargetInput,
-): Promise<{ readonly target: ModelRef; readonly explanation: RoutingExplanation; readonly reservationID?: string } | undefined> {
-  const { ctx, options, parsedCandidates, supportedProviders, isExcluded, health, spending, requirements, incumbent, visitedModels, trace, sessionID } = input
+): Promise<SelectTargetOutput | undefined> {
+  const { ctx, options, parsedCandidates, supportedProviders, isExcluded, health, spending, requirements, incumbent, visitedModels, dryRun, signal, trace, sessionID } = input
 
   let models: readonly HostModelEntry[]
   try {
@@ -725,6 +847,8 @@ async function selectTarget(
               id: decision.selected.catalog.modelID,
               ...(decision.variant ? { variant: decision.variant } : {}),
             },
+            tier: "subscription",
+            requiresMeteredAuthorization: false,
             explanation,
           }
         }
@@ -755,7 +879,13 @@ async function selectTarget(
       trace,
       sessionID,
     })
-    if (freeResult) return freeResult
+    if (freeResult) {
+      return {
+        ...freeResult,
+        tier: "free",
+        requiresMeteredAuthorization: false,
+      }
+    }
   }
 
   if (options.fallback.openrouter.enabled && fallback.openrouter.length > 0) {
@@ -779,11 +909,19 @@ async function selectTarget(
       requirements,
       ...(incumbent ? { incumbent } : {}),
       ...(visitedModels ? { visitedModels } : {}),
+      ...(dryRun !== undefined ? { dryRun } : {}),
+      ...(signal !== undefined ? { signal } : {}),
       exclusions,
       trace,
       sessionID,
     })
-    if (openrouterResult) return openrouterResult
+    if (openrouterResult) {
+      return {
+        ...openrouterResult,
+        tier: "openrouter",
+        requiresMeteredAuthorization: true,
+      }
+    }
   }
 
   trace("v2 Auto no eligible candidate", { sessionID, exclusions })
@@ -887,11 +1025,13 @@ async function selectOpenRouterTier(input: {
   readonly requirements: TaskRequirements
   readonly incumbent?: ModelRef
   readonly visitedModels?: ReadonlySet<string>
+  readonly dryRun?: boolean
+  readonly signal?: AbortSignal
   readonly exclusions: Array<{ readonly ref: string; readonly reason: string; readonly quotaStatus: "unknown" }>
   readonly trace: Trace
   readonly sessionID: string
-}): Promise<{ readonly target: ModelRef; readonly explanation: RoutingExplanation; readonly reservationID: string } | undefined> {
-  const { ctx, options, candidates, models, isExcluded, reference, speed, health, spending, quotaDocument, requirements, incumbent, visitedModels, exclusions, trace, sessionID } = input
+}): Promise<{ readonly target: ModelRef; readonly explanation: RoutingExplanation; readonly reservationID?: string } | undefined> {
+  const { ctx, options, candidates, models, isExcluded, reference, speed, health, spending, quotaDocument, requirements, incumbent, visitedModels, dryRun, signal, exclusions, trace, sessionID } = input
   if (!(await hasUsableProviderConnection(ctx, "openrouter"))) {
     exclusions.push({ ref: "openrouter/*", reason: "openrouter has no active connection", quotaStatus: "unknown" })
     return
@@ -953,6 +1093,18 @@ async function selectOpenRouterTier(input: {
       options.spending,
       autoSet.has(chosen.ref),
     )
+
+    const target: ModelRef = {
+      providerID: chosen.catalog.providerID,
+      id: chosen.catalog.modelID,
+      ...(decision.variant ? { variant: decision.variant } : {}),
+    }
+
+    if (dryRun) {
+      const explanation = augmentExclusions(buildRoutingExplanation(decision, requirements), exclusions)
+      return { target, explanation }
+    }
+
     const check = await spending.checkAndReserve({
       sessionID,
       ref: chosen.ref,
@@ -968,13 +1120,27 @@ async function selectOpenRouterTier(input: {
       continue
     }
 
+    // Mandatory single-request user authorization for any potentially billable provider.
+    if (isPotentiallyBillable({ verifiedSubscription: false, verifiedFree: false })) {
+      const auth = await requestMeteredAuthorization(ctx, {
+        sessionID,
+        target,
+        spending: check,
+        fallbackReason: "subscription quota and free fallbacks are unavailable or exhausted",
+        ...(signal !== undefined ? { signal } : {}),
+      })
+      if (!auth.authorized) {
+        await spending.release(check.reservationID)
+        exclusions.push({ ref: chosen.ref, reason: auth.reason, quotaStatus: "unknown" })
+        trace("v2 Auto metered authorization denied", { sessionID, model: chosen.ref, reason: auth.reason })
+        // Stop automatic routing rather than attempting unapproved paid inference.
+        return
+      }
+    }
+
     const explanation = augmentExclusions(buildRoutingExplanation(decision, requirements), exclusions)
     return {
-      target: {
-        providerID: chosen.catalog.providerID,
-        id: chosen.catalog.modelID,
-        ...(decision.variant ? { variant: decision.variant } : {}),
-      },
+      target,
       explanation,
       reservationID: check.reservationID,
     }
@@ -1267,5 +1433,93 @@ function readRoute(value: unknown): PersistedRouteState | undefined {
     model: normalizeRef({ providerID: model.providerID, id: model.id, ...(variant === undefined ? {} : { variant }) }),
     selectedAt: value.selectedAt,
     ...(lastDecision ? { lastDecision } : {}),
+  }
+}
+
+async function collectAutoStatus(input: {
+  readonly ctx: Plugin.Context
+  readonly sessionID: string
+  readonly options: ModelOptions
+  readonly parsedCandidates: readonly ParsedCandidate[]
+  readonly supportedProviders: ReadonlySet<string>
+  readonly isExcluded: ReturnType<typeof compileExclusions>
+  readonly health: ProviderHealth
+  readonly spending: SpendingController
+}): Promise<AutoStatusSnapshot> {
+  const { ctx, sessionID, options, parsedCandidates, supportedProviders, isExcluded, health, spending } = input
+  const session = await ctx.session.get({ sessionID })
+  const persisted = await ctx.storage.get(stateKey(sessionID)).then(readRoute, () => undefined)
+  const currentModel = session.model ? normalizeRef(session.model) : null
+  const mode = determineAutoMode({
+    session: {
+      ...(session.parentID !== undefined ? { parentID: session.parentID } : {}),
+      ...(currentModel ? { model: currentModel } : {}),
+    },
+    ...(persisted?.model ? { persistedModel: persisted.model } : {}),
+  })
+
+  const quotaOptions = quotaOptionsOf(options)
+  let quotaDocument: unknown
+  let exportError: string | undefined
+  if (options.quota.enabled) {
+    try {
+      quotaDocument = await readQuotaExport(quotaOptions.path)
+    } catch (error) {
+      exportError = error instanceof Error ? error.message : String(error)
+    }
+  } else {
+    exportError = "disabled"
+  }
+
+  let models: readonly HostModelEntry[] = []
+  try {
+    ;({ data: models } = await ctx.model.list())
+  } catch {
+    models = []
+  }
+
+  const refs = expandCandidateRefs(parsedCandidates, options.discover, models, supportedProviders)
+  const ledger = quotaDocument !== undefined
+    ? createExportQuotaLedger(quotaDocument, refs.map((r) => ({ providerID: r.providerID, id: r.id })), quotaOptions)
+    : undefined
+
+  const candidates = refs
+    .filter((ref) => !isExcluded(ref.providerID, ref.id))
+    .map((ref) => {
+      const baseRef = { providerID: ref.providerID, id: ref.id }
+      const inCatalog = models.some((m) => m.providerID === ref.providerID && m.id === ref.id && m.enabled !== false && m.status !== "deprecated")
+      const snapshot = ledger?.snapshotFor(baseRef)
+      const poolID = ledger?.poolIDFor(baseRef)
+      const cooldown = health.isTargetCoolingDown({
+        providerID: ref.providerID,
+        id: ref.id,
+        ...(poolID ? { poolID } : {}),
+      })
+      return summarizeQuotaSnapshot(formatModelRef(ref), inCatalog, snapshot, cooldown)
+    })
+
+  return {
+    sessionID,
+    mode,
+    currentModel,
+    autoOwnedModel: persisted?.model ?? null,
+    discover: options.discover,
+    classifier: options.classifier,
+    quota: {
+      enabled: options.quota.enabled,
+      exportAvailable: quotaDocument !== undefined,
+      ...(exportError ? { exportError } : {}),
+      maxAgeSeconds: options.quota.maxAgeSeconds,
+    },
+    candidates,
+    cooldowns: health.snapshot(),
+    fallback: {
+      freeEnabled: options.fallback.free.enabled,
+      openrouterEnabled: options.fallback.openrouter.enabled,
+      allowAutoRouter: options.fallback.openrouter.allowAutoRouter,
+      meteredRequiresConfirmation: true,
+    },
+    spending: await readSpendingSummary(spending, options.spending),
+    lastDecision: persisted?.lastDecision ?? null,
   }
 }

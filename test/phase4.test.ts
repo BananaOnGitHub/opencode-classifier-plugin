@@ -93,6 +93,7 @@ function createMockHost(initial: ModelRef = AUTO) {
   let models: ReturnType<typeof catalogEntry>[] = []
   let quotaDoc: unknown = defaultQuotaExport()
   let quotaDir: string | undefined
+  let nextFormDecision: { type: "reply"; approve: boolean } | { type: "cancel" } | undefined
 
   function pick(sessionID: string, model: ModelRef) {
     const ses = sessions.get(sessionID)!
@@ -146,6 +147,28 @@ function createMockHost(initial: ModelRef = AUTO) {
         },
         get: async ({ sessionID }: { sessionID: string }) => structuredClone(sessions.get(sessionID)!),
         context: async ({ sessionID }: { sessionID: string }) => structuredClone(sessions.get(sessionID)?.contextMessages ?? []),
+        form: {
+          create: async (input: { sessionID: string; title: string; fields: unknown[] }) => {
+            const formID = `form_${Date.now()}`
+            if (nextFormDecision?.type === "reply") {
+              const approve = nextFormDecision.approve
+              queueMicrotask(() => {
+                events.emit("event", {
+                  type: "form.replied",
+                  data: { id: formID, sessionID: input.sessionID, answer: { approve } },
+                })
+              })
+            } else if (nextFormDecision?.type === "cancel") {
+              queueMicrotask(() => {
+                events.emit("event", {
+                  type: "form.cancelled",
+                  data: { id: formID, sessionID: input.sessionID },
+                })
+              })
+            }
+            return { id: formID, sessionID: input.sessionID, title: input.title, fields: input.fields }
+          },
+        },
         async switchModel(input: { sessionID: string; model: ModelRef }) {
           switches.push(input)
           pick(input.sessionID, input.model)
@@ -211,6 +234,7 @@ function createMockHost(initial: ModelRef = AUTO) {
     addSession: (id: string, model: ModelRef = AUTO) => {
       sessions.set(id, { id, model, time: { updated: 1 }, contextMessages: [] })
     },
+    setFormDecision: (decision: typeof nextFormDecision) => { nextFormDecision = decision },
     setModels: (next: ReturnType<typeof catalogEntry>[]) => { models = next },
     setQuota: async (next: unknown) => {
       quotaDoc = next
@@ -380,6 +404,12 @@ test("OpenRouter native auto router works when opted in and spending controls ar
   })
   t.after(() => plugin.stop?.())
 
+  // Without explicit user approval, OpenRouter dispatch fails closed (no metered inference).
+  mock.setFormDecision({ type: "cancel" })
+  await assert.rejects(plugin.prompt("Refactor src/app.ts"), /Auto has no eligible model/)
+
+  // With explicit single-request approval, OpenRouter native auto router dispatches once.
+  mock.setFormDecision({ type: "reply", approve: true })
   await plugin.prompt("Refactor src/app.ts")
   assert.deepEqual(mock.sessions.get("ses_1")!.model, { providerID: "openrouter", id: "auto", variant: "low" })
 

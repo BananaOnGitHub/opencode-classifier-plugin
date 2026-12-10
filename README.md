@@ -98,7 +98,15 @@ unavailable:
   Strictly opt-in and supports explicit OpenRouter models as well as OpenRouter's
   native router (`openrouter/auto` when `allowAutoRouter: true`). Paid OpenRouter
   fallback fails closed unless `routing.models.spending.enabled: true` with a
-  positive `maxSpendUsd` budget.
+  positive `maxSpendUsd` budget **and** the user approves the specific request.
+- **Mandatory per-request spending authorization**: Subscription models (with
+  verified OAuth/ACP + quota) and verified free models may be selected
+  automatically. Any potentially billable provider (OpenRouter paid models or
+  any non-subscription/non-free provider) requires explicit single-request user
+  confirmation via OpenCode's native `session.form` before dispatch, showing the
+  proposed provider/model, estimated cost, remaining budget, and fallback reason.
+  Approval defaults to denied if cancelled, declined, timed out, or unavailable,
+  and is never persisted across turns.
 - **Spending controls (`routing.models.spending`)**: Combines local cumulative
   spend accounting, per-session in-flight reservations, and OpenRouter's
   allowance row from `quota-export.json` (`providers.openrouter`), failing closed
@@ -116,6 +124,61 @@ unavailable:
   (`maxRetries: 2`), and refuses blind replay if the current turn already
   executed tool calls or emitted substantial partial output. Manual model
   selections are never intercepted.
+
+### Diagnostic commands (no inference, no model switch)
+
+- `/auto-status`: Inspect whether Auto mode is active or manual, current model
+  and variant, discovered candidates, quota status and reserves, active
+  cooldowns, fallback/spending settings, and the latest routing summary.
+- `/router-explain`: Explain the most recent routing decision in plain terms,
+  including score breakdown, classification signals, candidate rankings,
+  exclusions, and stickiness/ACP switch friction.
+- `/router-dry-run <prompt>`: Evaluate routing for a sample prompt locally
+  without submitting an inference turn, modifying the session model, or
+  reserving spending.
+- `/auto-off`: Leave Auto mode while keeping the exact current model and variant.
+
+### WSL2 Backend & Windows Desktop Installation
+
+OpenCode Desktop currently cannot load third-party GUI plugins from a remote
+WSL2 server. This plugin **does not require any GUI plugin**: all routing,
+virtual model registration (`Model Router → Auto`), slash commands, and
+`session.form` confirmations run natively on the WSL2 backend using standard V2
+primitives, and the standalone Windows Desktop client displays them natively.
+
+1. **WSL2 backend plugin installation**: Add the plugin entry from
+   [`opencode.example.jsonc`](opencode.example.jsonc) to your WSL2 OpenCode
+   config (for example `~/.config/opencode/opencode.jsonc` or project
+   `opencode.jsonc`), pointing `"package"` at your local checkout path inside
+   WSL2 (e.g. `"/home/<user>/Agent-Stuff/opencode-classifier-plugin"`).
+2. **Enable OpenCode Quota JSON export**: In your WSL2 OpenCode Quota settings
+   (`~/.config/opencode/opencode-quota/settings.jsonc`), ensure
+   `"system": { "exportFile": true }` is enabled so OpenCode Quota writes
+   `~/.cache/opencode/quota-export.json` (schema v3).
+3. **Verify without spending quota**: Restart or reload your WSL2 OpenCode
+   backend, connect from Windows Desktop, select **Model Router → Auto** in the
+   picker, and run `/auto-status` followed by `/router-dry-run Fix typo in README`.
+   Confirm `Quota Export: readable`, your `openai` / `antigravity-acp` /
+   `github-copilot` candidates appear with valid quota states, and the dry-run
+   picks an expected target without switching models or calling inference.
+
+### Minimal Live Validation Sequence (Low Quota Impact)
+
+Once installed and verified via `/auto-status` and `/router-dry-run`:
+1. **Simple Auto routing**: Select **Model Router → Auto** and send a tiny
+   prompt (`Reply with OK only`). Confirm the picker updates to a real model and
+   `/router-explain` shows `complexity=fast` and `source=local`.
+2. **Stickiness & context continuity**: Send a follow-up question in the same
+   session (`What did you just reply?`). Confirm the session stays on the
+   incumbent model (`[sticky]`) with unified conversation history.
+3. **Manual override & `/auto-off`**: Switch manually to another model in the
+   picker and send `Reply with OK2`; confirm Auto does not override your pick.
+   Switch back to **Auto**, trigger one turn, run `/auto-off`, and confirm the
+   exact model/variant remains pinned without Auto switching away.
+4. **Quota-based exclusion check**: Inspect `/auto-status` after a window drops
+   at or below its reserve (or temporarily set a high test reserve in
+   `routing.models.quota.reserves`) and run `/router-dry-run` to confirm the
+   reserved provider is excluded cleanly before dispatching any turn.
 
 Permission automation, agent routing and context filtering are off by default on
 V2. To use one of those legacy features, set `decision.enabled: true` and

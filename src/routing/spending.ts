@@ -78,6 +78,7 @@ export interface SpendingController {
   }): Promise<SpendingCheckResult>
   settle(reservationID: string, actualUsd?: number): Promise<void>
   release(reservationID: string): Promise<void>
+  releaseSession(sessionID: string): Promise<void>
   inspect(): Promise<PersistedSpendingState>
 }
 
@@ -509,6 +510,14 @@ export function createSpendingController(
       withLock(async () => {
         const state = await readState()
         const remaining = state.reservations.filter((item) => item.id !== reservationID)
+        if (remaining.length === state.reservations.length) return
+        await writeState({ ...state, reservations: remaining })
+      }),
+
+    releaseSession: (sessionID) =>
+      withLock(async () => {
+        const state = await readState()
+        const remaining = state.reservations.filter((item) => item.sessionID !== sessionID)
         if (remaining.length === state.reservations.length) return
         await writeState({ ...state, reservations: remaining })
       }),
