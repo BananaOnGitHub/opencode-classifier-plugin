@@ -138,6 +138,23 @@ unavailable:
   reserving spending.
 - `/auto-off`: Leave Auto mode while keeping the exact current model and variant.
 
+On OpenCode Desktop and Web, `/auto-status`, `/router-explain`, and
+`/router-dry-run` wait for any active turn to become idle (`session.wait`) and
+post their Markdown report into the chat via `session.prompt` with
+`delivery: "steer"` and `resume: false` (the same delivery path used by
+`@slkiser/opencode-quota`, because OpenCode Desktop 2.5.1 renders
+`session.synthetic` only as a collapsed single-line notice under `Updates`
+without the report body). The plugin filters these tagged report messages out
+of `prompt`, `context`, `compaction`, `generate`, and `title` hooks so they
+never trigger inference, model switching, or session titling.
+
+**Note on Desktop 2.5.1 sidebar indicator (`resume: false`):** OpenCode
+Desktop 2.5.1 counts non-`synthetic` items waiting in the session inbox as
+`busy`, so the sidebar activity indicator can stay spinning after a diagnostic
+report is displayed until you send your next message (which drains the inbox
+item without sending the report to the model). The OpenCode server session
+itself is idle and no model turn is running.
+
 ### WSL2 Backend & Windows Desktop Installation
 
 OpenCode Desktop currently cannot load third-party GUI plugins from a remote

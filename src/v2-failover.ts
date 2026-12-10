@@ -1,6 +1,7 @@
 import { classifyProviderError, type ProviderErrorInput, type ProviderHealth } from "./routing/health.ts"
 import type { Trace } from "./trace.ts"
 import type { ModelRef } from "./types.ts"
+import { containsRouterReport, ROUTER_REPORT_METADATA_KEY } from "./v2-diagnostics.ts"
 import type { RouteOutcome } from "./v2-route.ts"
 
 /** The parts of the host's `session.hook("retry")` event the failover uses. */
@@ -118,10 +119,13 @@ export function createFailoverHook(deps: FailoverDeps): (event: RetryEvent) => P
 export function hasCurrentTurnSideEffects(messages: readonly unknown[]): { readonly safe: boolean; readonly reason?: string } {
   if (!Array.isArray(messages) || messages.length === 0) return { safe: true }
 
-  // Find the latest user/synthetic prompt boundary; only assistant messages after it belong to the current turn.
+  // Find the latest non-diagnostic user/synthetic prompt boundary; only assistant messages after it belong to the current turn.
   let startIndex = 0
   for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i] as { type?: unknown } | undefined
+    const msg = messages[i] as { type?: unknown; text?: unknown; metadata?: Record<string, unknown> } | undefined
+    if (msg?.type === "user" && (msg.metadata?.[ROUTER_REPORT_METADATA_KEY] !== undefined || (typeof msg.text === "string" && containsRouterReport(msg.text)))) {
+      continue
+    }
     if (msg?.type === "user" || msg?.type === "synthetic") {
       startIndex = i + 1
       break

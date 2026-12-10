@@ -68,7 +68,7 @@ function catalogEntry(providerID: string, id: string, overrides: Record<string, 
   }
 }
 
-function createPhase5Host(initial: ModelRef = AUTO, opts: { withForm?: boolean } = { withForm: true }) {
+function createPhase5Host(initial: ModelRef = AUTO, opts: { withForm?: boolean; withPromptApi?: boolean } = { withForm: true, withPromptApi: true }) {
   const events = new EventEmitter()
   const storage = new Map<string, unknown>()
   const connections = new Map<string, unknown>([
@@ -82,6 +82,14 @@ function createPhase5Host(initial: ModelRef = AUTO, opts: { withForm?: boolean }
     time: { updated: 1 },
   }
   const switches: Array<{ sessionID: string; model: ModelRef }> = []
+  const waits: string[] = []
+  const postedPrompts: Array<{
+    sessionID: string
+    text: string
+    metadata?: Record<string, unknown>
+    delivery?: string
+    resume?: boolean
+  }> = []
   const synthetics: Array<{ sessionID: string; text: string; description?: string | null; resume?: boolean | null }> = []
   const formsCreated: Array<{ title: string; fields: Array<{ key: string; default?: unknown; description?: string }> }> = []
   let models: ReturnType<typeof catalogEntry>[] = []
@@ -144,6 +152,32 @@ function createPhase5Host(initial: ModelRef = AUTO, opts: { withForm?: boolean }
         },
         get: async () => structuredClone(session),
         context: async () => [],
+        wait: async ({ sessionID }: { sessionID: string }) => {
+          waits.push(sessionID)
+        },
+        ...(opts.withPromptApi === false
+          ? {}
+          : {
+              prompt: async (input: {
+                sessionID: string
+                text: string
+                metadata?: Record<string, unknown>
+                delivery?: string
+                resume?: boolean
+              }) => {
+                postedPrompts.push(input)
+                // OpenCode 2.5.1 fires `session.hook("prompt")` synchronously inside SessionPrompt.prepare.
+                const promptEvent = {
+                  sessionID: input.sessionID,
+                  messageID: `msg_diag_${postedPrompts.length}`,
+                  prompt: { text: input.text },
+                  metadata: input.metadata,
+                  delivery: input.delivery ?? "steer",
+                }
+                for (const cb of hooks.get("prompt") ?? []) await cb(promptEvent)
+                return { id: promptEvent.messageID }
+              },
+            }),
         synthetic: async (input: { sessionID: string; text: string; description?: string | null; resume?: boolean | null }) => {
           synthetics.push(input)
           return { id: "syn_1" }
@@ -189,9 +223,13 @@ function createPhase5Host(initial: ModelRef = AUTO, opts: { withForm?: boolean }
     return {
       stop,
       commands,
+      hooks,
       async prompt(text: string) {
         const input = { sessionID: session.id, messageID: "msg_1", prompt: { text }, delivery: "steer" }
         for (const cb of hooks.get("prompt") ?? []) await cb(input)
+      },
+      async runHook(name: string, event: any) {
+        for (const cb of hooks.get(name) ?? []) await cb(event)
       },
       async command(name: string, text = "") {
         await commands.get(name)!({ sessionID: session.id, prompt: { text }, delivery: "steer" })
@@ -203,6 +241,8 @@ function createPhase5Host(initial: ModelRef = AUTO, opts: { withForm?: boolean }
     start,
     session,
     switches,
+    waits,
+    postedPrompts,
     synthetics,
     formsCreated,
     connections,
@@ -369,15 +409,21 @@ test("diagnostic commands /auto-status, /router-explain, and /router-dry-run ins
   })
   t.after(() => plugin.stop?.())
 
-  // Dry-run BEFORE any prompt: must not switch model or create storage state
+  // Dry-run BEFORE any prompt: must wait, post full report with steer+resume=false, never trigger Auto switch/storage/synthetics
   await plugin.command("router-dry-run", "Architect a distributed OAuth state machine across modules")
   assert.deepEqual(host.session.model, AUTO)
   assert.deepEqual(host.switches, [])
   assert.equal(host.storage.size, 0)
-  assert.equal(host.synthetics.length, 1)
-  assert.equal(host.synthetics[0]!.resume, false)
-  assert.match(host.synthetics[0]!.text, /Dry Run/)
-  assert.match(host.synthetics[0]!.text, /openai\/gpt-5\.4/)
+  assert.equal(host.synthetics.length, 0)
+  assert.deepEqual(host.waits, ["ses_p5"])
+  assert.equal(host.postedPrompts.length, 1)
+  assert.equal(host.postedPrompts[0]!.delivery, "steer")
+  assert.equal(host.postedPrompts[0]!.resume, false)
+  assert.equal((host.postedPrompts[0]!.metadata as { modelRouterDiagnostic?: { command?: string } })?.modelRouterDiagnostic?.command, "router-dry-run")
+  assert.match(host.postedPrompts[0]!.text, /^\[Model Router report\]\n/)
+  assert.match(host.postedPrompts[0]!.text, /Dry Run/)
+  assert.match(host.postedPrompts[0]!.text, /openai\/gpt-5\.4/)
+  assert.match(host.postedPrompts[0]!.text, /\n\[End of Model Router report\]$/)
 
   // Run one real prompt with a sensitive dummy phrase and verify no raw prompt text leaks into storage
   await plugin.prompt("Fix typo in SECRET_TOKEN_PROMPT_TEXT README.md")
@@ -385,19 +431,69 @@ test("diagnostic commands /auto-status, /router-explain, and /router-dry-run ins
   const storedJson = JSON.stringify(host.storage.get("routing.auto.v1/ses_p5"))
   assert.equal(storedJson.includes("SECRET_TOKEN_PROMPT_TEXT"), false)
 
-  // /auto-status and /router-explain emit non-resuming notices and perform zero switches/fetches
+  // /auto-status and /router-explain wait then emit non-resuming steer prompt reports and perform zero switches/fetches
   await plugin.command("auto-status")
   await plugin.command("router-explain")
-  assert.equal(host.synthetics.length, 3)
-  assert.equal(host.synthetics[1]!.resume, false)
-  assert.match(host.synthetics[1]!.text, /Auto Status/)
-  assert.match(host.synthetics[1]!.text, /Auto Mode\*\*: auto/)
-  assert.match(host.synthetics[1]!.text, /Candidates & Quota/)
-  assert.equal(host.synthetics[2]!.resume, false)
-  assert.match(host.synthetics[2]!.text, /Decision Explanation/)
-  assert.match(host.synthetics[2]!.text, /Score Breakdown/)
+  assert.equal(host.synthetics.length, 0)
+  assert.deepEqual(host.waits, ["ses_p5", "ses_p5", "ses_p5"])
+  assert.equal(host.postedPrompts.length, 3)
+  assert.equal(host.postedPrompts[1]!.delivery, "steer")
+  assert.equal(host.postedPrompts[1]!.resume, false)
+  assert.match(host.postedPrompts[1]!.text, /Auto Status/)
+  assert.match(host.postedPrompts[1]!.text, /Auto Mode\*\*: auto/)
+  assert.match(host.postedPrompts[1]!.text, /Candidates & Quota/)
+  assert.equal(host.postedPrompts[2]!.delivery, "steer")
+  assert.equal(host.postedPrompts[2]!.resume, false)
+  assert.match(host.postedPrompts[2]!.text, /Decision Explanation/)
+  assert.match(host.postedPrompts[2]!.text, /Score Breakdown/)
   assert.equal(host.switches.length, 1)
   assert.equal(fetches, 0)
+
+  // Verify model-request hooks strip diagnostic reports from context/compaction/generate/title without dropping real messages
+  const statusReportText = host.postedPrompts[1]!.text
+  const reportMsg = {
+    role: "user",
+    metadata: host.postedPrompts[1]!.metadata,
+    content: [{ type: "text", text: statusReportText }],
+  }
+  const realUserMsg = { role: "user", content: [{ type: "text", text: "Explain the bug" }] }
+  const assistantMsg = { role: "assistant", content: [{ type: "text", text: "Fixed it." }] }
+  for (const hookName of ["context", "compaction", "generate"] as const) {
+    const evt = { messages: [reportMsg, realUserMsg, assistantMsg] }
+    await plugin.runHook(hookName, evt)
+    assert.deepEqual(evt.messages, [realUserMsg, assistantMsg])
+  }
+  const checkpointEvt = {
+    messages: [{
+      role: "user",
+      content: [{ type: "text", text: `[User]: Fix bug\n\n[User]: ${statusReportText}\n\n[Assistant]: Done` }],
+    }],
+  }
+  await plugin.runHook("compaction", checkpointEvt)
+  assert.equal(checkpointEvt.messages[0]!.content[0]!.text, "[User]: Fix bug\n\n[User]: \n\n[Assistant]: Done")
+
+  const titleReportOnlyEvt: { messages: any[]; result?: string } = {
+    messages: [{ role: "user", content: [{ type: "text", text: statusReportText }] }],
+  }
+  await plugin.runHook("title", titleReportOnlyEvt)
+  assert.equal(titleReportOnlyEvt.result, "")
+
+  const titleWithRealPromptEvt: { messages: any[]; result?: string } = {
+    messages: [{ role: "user", content: [{ type: "text", text: `${statusReportText}\nFix bug` }] }],
+  }
+  await plugin.runHook("title", titleWithRealPromptEvt)
+  assert.equal(titleWithRealPromptEvt.result, undefined)
+  assert.equal(titleWithRealPromptEvt.messages[0]!.content[0]!.text, "\nFix bug")
+
+  // Minimal host fallback when session.prompt is absent still falls back to synthetic
+  const legacyHost = createPhase5Host(AUTO, { withForm: true, withPromptApi: false })
+  t.after(() => legacyHost.cleanup())
+  legacyHost.setModels([catalogEntry("openai", "gpt-5.4")])
+  const legacyPlugin = await legacyHost.start({ routing: { models: { enabled: true, discover: true } } })
+  t.after(() => legacyPlugin.stop?.())
+  await legacyPlugin.command("auto-status")
+  assert.equal(legacyHost.synthetics.length, 1)
+  assert.equal(legacyHost.synthetics[0]!.resume, false)
 })
 
 test("all external classification, paid fallback, spending, and unrelated automations remain disabled by default", () => {

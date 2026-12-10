@@ -10,6 +10,7 @@ import { createTracer, type Trace } from "./trace.ts"
 import type { ResolvedOptions } from "./types.ts"
 import { setupAutoRouting } from "./v2-auto.ts"
 import { narrowRequestCapabilities, pinnedCapabilityKeys } from "./v2-capabilities.ts"
+import { isDiagnosticReportPrompt } from "./v2-diagnostics.ts"
 
 export async function setupV2(ctx: Plugin.Context): Promise<(() => void) | undefined> {
   const options = resolveOptions(ctx.options, "v2")
@@ -37,7 +38,9 @@ async function setupOptionalFeatures(ctx: Plugin.Context, options: ResolvedOptio
   if (!filtersContext && !routing.agents.enabled) return
 
   const tasks = new Map<string, string>()
-  await ctx.session.hook("prompt", async ({ sessionID, prompt }) => {
+  await ctx.session.hook("prompt", async (promptEvent) => {
+    if (isDiagnosticReportPrompt(promptEvent)) return
+    const { sessionID, prompt } = promptEvent
     const task = truncate(prompt.text.trim() || "[non-text user request]", options.privacy.maxPromptChars)
     if (filtersContext) tasks.set(sessionID, task)
     if (!routing.agents.enabled) return

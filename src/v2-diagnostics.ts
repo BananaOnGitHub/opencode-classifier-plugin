@@ -189,17 +189,107 @@ export function formatDryRunReport(promptText: string, result: DryRunResult): st
   return lines.join("\n")
 }
 
+export const ROUTER_REPORT_METADATA_KEY = "modelRouterDiagnostic"
+const QUOTA_REPORT_METADATA_KEY = "opencodeQuota"
+
+export type RouterReportMetadata = {
+  readonly command: string
+  readonly title: string
+  readonly at: number
+}
+
+const ROUTER_REPORT_START = "[Model Router report]"
+const ROUTER_REPORT_END = "[End of Model Router report]"
+const ROUTER_REPORT_BLOCKS = /\[Model Router report\][\s\S]*?\[End of Model Router report\]/g
+
+export function formatRouterReportMessage(report: string): string {
+  return `${ROUTER_REPORT_START}\n${report.trimEnd()}\n${ROUTER_REPORT_END}`
+}
+
+export function containsRouterReport(text: string): boolean {
+  return text.includes(ROUTER_REPORT_START)
+}
+
+export function removeRouterReports(text: string): string {
+  return text.replace(ROUTER_REPORT_BLOCKS, "")
+}
+
+export function isDiagnosticReportPrompt(event: {
+  readonly prompt?: { readonly text?: string }
+  readonly metadata?: Record<string, unknown>
+}): boolean {
+  if (event.metadata?.[ROUTER_REPORT_METADATA_KEY] !== undefined) return true
+  if (event.metadata?.[QUOTA_REPORT_METADATA_KEY] !== undefined) return true
+  return typeof event.prompt?.text === "string" && containsRouterReport(event.prompt.text)
+}
+
+export interface DiagnosticHookMessagePart {
+  readonly type: string
+  readonly text?: string | null
+}
+
+export interface DiagnosticHookMessage {
+  readonly role: string
+  readonly metadata?: Record<string, unknown>
+  readonly content: ReadonlyArray<DiagnosticHookMessagePart>
+}
+
+export function hasRouterReportText(part: DiagnosticHookMessagePart): boolean {
+  return part.type === "text" && typeof part.text === "string" && containsRouterReport(part.text)
+}
+
+/**
+ * Drops tagged diagnostic report messages and strips report blocks out of copied
+ * user text (such as compaction checkpoints and title prompts) so diagnostic
+ * reports never reach model requests.
+ */
+export function withoutRouterReports<M extends DiagnosticHookMessage>(messages: readonly M[]): M[] {
+  return messages.flatMap((message): M[] => {
+    if (message.role !== "user") return [message]
+    if (message.metadata?.[ROUTER_REPORT_METADATA_KEY] !== undefined) return []
+    if (!message.content.some(hasRouterReportText)) return [message]
+    const content = message.content.map((part) =>
+      hasRouterReportText(part) ? { ...part, text: removeRouterReports(part.text as string) } : part,
+    )
+    return [{ ...message, content }]
+  })
+}
+
 export async function emitDiagnosticNotice(
   ctx: Plugin.Context,
   sessionID: string,
+  command: string,
   title: string,
   text: string,
   trace: Trace,
 ): Promise<void> {
-  trace("v2 Auto diagnostic", { sessionID, title, text })
-  const synthetic = (ctx.session as { synthetic?: Plugin.Context["session"]["synthetic"] } | undefined)?.synthetic
-  if (typeof synthetic === "function") {
-    await synthetic({
+  trace("v2 Auto diagnostic", { sessionID, command, title, text })
+  const session = ctx.session as {
+    wait?: Plugin.Context["session"]["wait"]
+    prompt?: Plugin.Context["session"]["prompt"]
+    synthetic?: Plugin.Context["session"]["synthetic"]
+  } | undefined
+  if (typeof session?.prompt === "function") {
+    // Wait for any active turn to finish so `delivery: "steer"` does not inject mid-turn.
+    if (typeof session.wait === "function") {
+      await session.wait({ sessionID }).catch(() => undefined)
+    }
+    const metadata: RouterReportMetadata = { command, title, at: Date.now() }
+    // OpenCode Desktop 2.5.1 displays `synthetic` only as a collapsed/truncated single line
+    // under Updates; posting via `session.prompt` with `delivery: "steer", resume: false`
+    // renders the full Markdown report without triggering inference, and hooks strip it
+    // from model context/compaction/generate/title requests.
+    await session.prompt({
+      sessionID,
+      text: formatRouterReportMessage(text),
+      metadata: { [ROUTER_REPORT_METADATA_KEY]: metadata },
+      delivery: "steer",
+      resume: false,
+    }).catch(() => undefined)
+    return
+  }
+  if (typeof session?.synthetic === "function") {
+    await session.synthetic({
       sessionID,
       text,
       description: title,

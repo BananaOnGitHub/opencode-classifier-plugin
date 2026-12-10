@@ -30,9 +30,14 @@ import {
   formatAutoStatusReport,
   formatDryRunReport,
   formatRouterExplainReport,
+  hasRouterReportText,
+  isDiagnosticReportPrompt,
+  ROUTER_REPORT_METADATA_KEY,
   readSpendingSummary,
   summarizeQuotaSnapshot,
+  withoutRouterReports,
   type AutoStatusSnapshot,
+  type DiagnosticHookMessage,
   type DryRunResult,
 } from "./v2-diagnostics.ts"
 import { createFailoverHook, hasCurrentTurnSideEffects, type RetryEvent } from "./v2-failover.ts"
@@ -145,107 +150,102 @@ export async function setupAutoRouting(
     editor.add({
       name: "auto-status",
       description: "Inspect Auto routing status, candidate quotas, cooldowns, and fallback settings",
-      execute: ({ sessionID }) => inSession(sessionID, async () => {
-        const snapshot = await collectAutoStatus({
-          ctx,
-          sessionID,
-          options,
-          parsedCandidates,
-          supportedProviders,
-          isExcluded,
-          health,
-          spending,
+      execute: async ({ sessionID }) => {
+        let report = ""
+        await inSession(sessionID, async () => {
+          const snapshot = await collectAutoStatus({
+            ctx,
+            sessionID,
+            options,
+            parsedCandidates,
+            supportedProviders,
+            isExcluded,
+            health,
+            spending,
+          })
+          report = formatAutoStatusReport(snapshot)
         })
-        await emitDiagnosticNotice(
-          ctx,
-          sessionID,
-          "Model Router — Auto Status",
-          formatAutoStatusReport(snapshot),
-          trace,
-        )
-      }),
+        await emitDiagnosticNotice(ctx, sessionID, "auto-status", "Model Router — Auto Status", report, trace)
+      },
     })
     editor.add({
       name: "router-explain",
       description: "Explain the most recent Auto model routing decision for this session",
-      execute: ({ sessionID }) => inSession(sessionID, async () => {
-        const persisted = await ctx.storage.get(stateKey(sessionID)).then(readRoute, () => undefined)
-        const report = formatRouterExplainReport(persisted?.lastDecision ?? null)
-        await emitDiagnosticNotice(
-          ctx,
-          sessionID,
-          "Model Router — Decision Explanation",
-          report,
-          trace,
-        )
-      }),
+      execute: async ({ sessionID }) => {
+        let report = ""
+        await inSession(sessionID, async () => {
+          const persisted = await ctx.storage.get(stateKey(sessionID)).then(readRoute, () => undefined)
+          report = formatRouterExplainReport(persisted?.lastDecision ?? null)
+        })
+        await emitDiagnosticNotice(ctx, sessionID, "router-explain", "Model Router — Decision Explanation", report, trace)
+      },
     })
     editor.add({
       name: "router-dry-run",
       description: "Evaluate Auto routing for a prompt without switching models or calling inference",
-      execute: ({ sessionID, prompt }) => inSession(sessionID, async () => {
-        const sampleText = prompt?.text?.trim() || "Review src/index.ts and fix any bugs"
-        const session = await ctx.session.get({ sessionID })
-        const selected = session.model ? normalizeRef(session.model) : undefined
-        const persisted = await ctx.storage.get(stateKey(sessionID)).then(readRoute, () => undefined)
-        const isAutoOwned = Boolean(
-          selected &&
-            (sameModelRef(selected, AUTO_MODEL) || (persisted && sameModelRef(selected, persisted.model))),
-        )
-        const incumbent = isAutoOwned && selected && !sameModelRef(selected, AUTO_MODEL) ? selected : undefined
-        const requirements = await classifyPrompt(
-          ctx,
-          sessionID,
-          session,
-          { prompt: { ...prompt, text: sampleText } },
-          options,
-          fullOptions,
-          trace,
-        )
-        const result = await selectTarget({
-          ctx,
-          options,
-          parsedCandidates,
-          supportedProviders,
-          isExcluded,
-          loadReference,
-          speed,
-          health,
-          spending,
-          requirements,
-          ...(incumbent ? { incumbent } : {}),
-          dryRun: true,
-          trace,
-          sessionID,
+      execute: async ({ sessionID, prompt }) => {
+        let report = ""
+        await inSession(sessionID, async () => {
+          const sampleText = prompt?.text?.trim() || "Review src/index.ts and fix any bugs"
+          const session = await ctx.session.get({ sessionID })
+          const selected = session.model ? normalizeRef(session.model) : undefined
+          const persisted = await ctx.storage.get(stateKey(sessionID)).then(readRoute, () => undefined)
+          const isAutoOwned = Boolean(
+            selected &&
+              (sameModelRef(selected, AUTO_MODEL) || (persisted && sameModelRef(selected, persisted.model))),
+          )
+          const incumbent = isAutoOwned && selected && !sameModelRef(selected, AUTO_MODEL) ? selected : undefined
+          const requirements = await classifyPrompt(
+            ctx,
+            sessionID,
+            session,
+            { prompt: { ...prompt, text: sampleText } },
+            options,
+            fullOptions,
+            trace,
+          )
+          const result = await selectTarget({
+            ctx,
+            options,
+            parsedCandidates,
+            supportedProviders,
+            isExcluded,
+            loadReference,
+            speed,
+            health,
+            spending,
+            requirements,
+            ...(incumbent ? { incumbent } : {}),
+            dryRun: true,
+            trace,
+            sessionID,
+          })
+          const dryRun: DryRunResult = result
+            ? {
+                target: result.target,
+                tier: result.tier,
+                requiresMeteredAuthorization: result.requiresMeteredAuthorization,
+                explanation: result.explanation,
+              }
+            : {
+                target: null,
+                tier: "none",
+                requiresMeteredAuthorization: false,
+                explanation: null,
+                error: "no eligible candidate found",
+              }
+          report = formatDryRunReport(sampleText, dryRun)
         })
-        const dryRun: DryRunResult = result
-          ? {
-              target: result.target,
-              tier: result.tier,
-              requiresMeteredAuthorization: result.requiresMeteredAuthorization,
-              explanation: result.explanation,
-            }
-          : {
-              target: null,
-              tier: "none",
-              requiresMeteredAuthorization: false,
-              explanation: null,
-              error: "no eligible candidate found",
-            }
-        await emitDiagnosticNotice(
-          ctx,
-          sessionID,
-          "Model Router — Dry Run",
-          formatDryRunReport(sampleText, dryRun),
-          trace,
-        )
-      }),
+        await emitDiagnosticNotice(ctx, sessionID, "router-dry-run", "Model Router — Dry Run", report, trace)
+      },
     })
   })
 
-  await ctx.session.hook("prompt", (promptEvent) => inSession(promptEvent.sessionID, async () => {
-    const { sessionID } = promptEvent
-    if (controller.signal.aborted) return
+  await ctx.session.hook("prompt", (promptEvent) => {
+    if (controller.signal.aborted || isDiagnosticReportPrompt(promptEvent)) return
+    return inSession(promptEvent.sessionID, async () => {
+      const { sessionID } = promptEvent
+      if (controller.signal.aborted) return
     const session = await ctx.session.get({ sessionID })
     if (session.parentID || !session.model) return
 
@@ -340,7 +340,32 @@ export async function setupAutoRouting(
       lastDecision: explanation,
     } as unknown as Parameters<typeof ctx.storage.set>[1])
     trace("v2 Auto switched", { sessionID, model: formatModelRef(target), summary: explanation.summary })
-  }))
+    })
+  })
+
+  for (const hookName of ["context", "compaction", "generate"] as const) {
+    await ctx.session.hook(hookName, (event) => {
+      event.messages = withoutRouterReports(
+        event.messages as unknown as readonly DiagnosticHookMessage[],
+      ) as unknown as typeof event.messages
+    })
+  }
+  await ctx.session.hook("title", (event) => {
+    const messages = event.messages as unknown as readonly DiagnosticHookMessage[]
+    if (
+      !messages.some(
+        (message) =>
+          message.role === "user" &&
+          (message.metadata?.[ROUTER_REPORT_METADATA_KEY] !== undefined || message.content.some(hasRouterReportText)),
+      )
+    ) return
+    const filtered = withoutRouterReports(messages)
+    event.messages = filtered as unknown as typeof event.messages
+    const textLeft = filtered.some((message) =>
+      message.content.some((part) => part.type === "text" && typeof part.text === "string" && part.text.trim() !== ""),
+    )
+    if (!textLeft) event.result = ""
+  })
 
   if (options.failover.enabled) {
     const quotaOpts = quotaOptionsOf(options)
