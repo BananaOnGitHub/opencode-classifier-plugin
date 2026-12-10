@@ -1,5 +1,10 @@
 import { defaultReferencePath, expandHome } from "./routing/reference.ts"
-import type { ModelRef, PluginOptions, ResolvedOptions } from "./types.ts"
+import type {
+  ModelProfileOverride,
+  ModelRef,
+  PluginOptions,
+  ResolvedOptions,
+} from "./types.ts"
 
 export const VIRTUAL_PROVIDER_ID = "jev-model-router"
 export const VIRTUAL_PROVIDER_NAME = "jev model router"
@@ -62,6 +67,39 @@ function numberMap(value: unknown, min: number, max: number): Record<string, num
   return out
 }
 
+function profileMap(value: unknown): Record<string, ModelProfileOverride> {
+  const input = record(value)
+  const out: Record<string, ModelProfileOverride> = {}
+  for (const [key, item] of Object.entries(input)) {
+    const trimmed = key.trim()
+    const row = record(item)
+    if (!trimmed || Object.keys(row).length === 0) continue
+    const override: ModelProfileOverride = {}
+    if (row.tier === "economy" || row.tier === "balanced" || row.tier === "advanced") {
+      override.tier = row.tier
+    }
+    if (typeof row.coding === "number" && Number.isFinite(row.coding)) override.coding = num(row.coding, 0.5, 0, 1)
+    if (typeof row.reasoning === "number" && Number.isFinite(row.reasoning)) override.reasoning = num(row.reasoning, 0.5, 0, 1)
+    if (typeof row.research === "number" && Number.isFinite(row.research)) override.research = num(row.research, 0.5, 0, 1)
+    if (typeof row.toolUse === "number" && Number.isFinite(row.toolUse)) override.toolUse = num(row.toolUse, 0.5, 0, 1)
+    if (typeof row.speed === "number" && Number.isFinite(row.speed)) override.speed = num(row.speed, 0.5, 0, 1)
+    if (Object.keys(record(row.effortCost)).length > 0) {
+      override.effortCost = numberMap(row.effortCost, 0.1, 20)
+    }
+    const cost = record(row.costPerMTok)
+    if (Object.keys(cost).length > 0) {
+      override.costPerMTok = {
+        ...(typeof cost.input === "number" && Number.isFinite(cost.input) ? { input: Math.max(0, cost.input) } : {}),
+        ...(typeof cost.output === "number" && Number.isFinite(cost.output) ? { output: Math.max(0, cost.output) } : {}),
+        ...(typeof cost.cacheRead === "number" && Number.isFinite(cost.cacheRead) ? { cacheRead: Math.max(0, cost.cacheRead) } : {}),
+        ...(typeof cost.cacheWrite === "number" && Number.isFinite(cost.cacheWrite) ? { cacheWrite: Math.max(0, cost.cacheWrite) } : {}),
+      }
+    }
+    if (Object.keys(override).length > 0) out[trimmed] = override
+  }
+  return out
+}
+
 /** A configured list replaces the default only when it is non-empty. */
 function listOr(value: unknown, fallback: readonly string[]): string[] {
   const list = stringList(value)
@@ -91,6 +129,8 @@ export function resolveOptions(raw: unknown, runtime: "v1" | "v2" = "v1"): Resol
   const models = record(routing.models)
   const modelsQuota = record(models.quota)
   const modelsThresholds = record(models.thresholds)
+  const modelsStickiness = record(models.stickiness)
+  const modelsScoring = record(models.scoring)
   const agents = record(routing.agents)
   const autoMode = record(source.autoMode)
   const autoModeCommandRules = record(autoMode.commandRules)
@@ -121,7 +161,25 @@ export function resolveOptions(raw: unknown, runtime: "v1" | "v2" = "v1"): Resol
     routing: {
       models: {
         enabled: routingEnabled && bool(models.enabled, true),
+        discover: bool(models.discover, false),
+        classifier: str(models.classifier, "local") === "external" ? "external" : "local",
         candidates: stringList(models.candidates),
+        profiles: profileMap(models.profiles),
+        stickiness: {
+          enabled: bool(modelsStickiness.enabled, true),
+          switchThreshold: num(modelsStickiness.switchThreshold, 0.15, 0, 2),
+          cacheFriction: num(modelsStickiness.cacheFriction, 0.2, 0, 2),
+          acpSwitchPenalty: num(modelsStickiness.acpSwitchPenalty, 0.15, 0, 2),
+          contextReferenceTokens: integer(modelsStickiness.contextReferenceTokens, 50_000, 1_000, 1_000_000),
+        },
+        scoring: {
+          qualitySurplus: num(modelsScoring.qualitySurplus, 0.6, 0, 5),
+          capabilityFit: num(modelsScoring.capabilityFit, 0.35, 0, 5),
+          quotaPressure: num(modelsScoring.quotaPressure, 0.9, 0, 5),
+          expiringQuota: num(modelsScoring.expiringQuota, 0.25, 0, 5),
+          burnCost: num(modelsScoring.burnCost, 0.35, 0, 5),
+          speedFit: num(modelsScoring.speedFit, 0.25, 0, 5),
+        },
         safetyMargin: num(models.safetyMargin, 0.1, 0, 0.9),
         exclude: stringList(models.exclude),
         providerPools: stringMap(models.providerPools),

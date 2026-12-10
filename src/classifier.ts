@@ -31,6 +31,9 @@ export interface TaskRequirementsInput {
   needsTools: boolean
   needsVision: boolean
   estimatedTurns: number
+  coding?: number
+  classificationSource?: "local" | "external"
+  signals?: readonly string[]
 }
 
 type RoutingThresholds = ResolvedOptions["routing"]["models"]["thresholds"]
@@ -168,6 +171,9 @@ export function requirementsFromRoute(
     research: route.research,
     complexity: route.complexity,
     prefersSpeed: tier === "economy",
+    ...(context.coding !== undefined ? { coding: context.coding } : {}),
+    ...(context.classificationSource !== undefined ? { classificationSource: context.classificationSource } : {}),
+    ...(context.signals !== undefined ? { signals: context.signals } : {}),
   }
 }
 

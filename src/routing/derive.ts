@@ -52,9 +52,11 @@ const EFFORT_LADDER: Readonly<Record<string, number>> = {
 
 /** Faster serving tiers of the same weights, priced like their base model. */
 const SPEED_SUFFIX = /-(highspeed|turbo|fast)$/
+/** Effort suffixes appended to some hosted model IDs (e.g. gemini-3-pro-high). */
+const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max|thinking)$/
 
-const FAST_NAME = /(flash|highspeed|turbo|mini|nano|lite|fast|haiku|spark|air)/
-const SLOW_NAME = /(pro|max|opus|ultra|heavy|deep)/
+const FAST_NAME = /(?:^|[-_.])(flash|highspeed|turbo|mini|nano|lite|fast|haiku|spark|air)(?:$|[-_.0-9])/
+const SLOW_NAME = /(?:^|[-_.])(pro|max|opus|ultra|heavy|deep)(?:$|[-_.0-9])/
 
 /** Where a derived price came from, strongest first. */
 type PriceSource = "host" | "model" | "family" | "none"
@@ -77,7 +79,7 @@ export function deriveProfile(
   reference: ReferenceIndex,
   now: number,
 ): PricedModelProfile {
-  const facts = reference.byModel.get(model.modelID.toLowerCase())
+  const facts = lookupReferenceModel(reference, model.modelID)
   const resolved = resolvePrice(model, reference)
   const capability = capabilityOf(resolved.price)
   const reasoning = facts?.reasoning === true || model.variantIDs.length > 0
@@ -112,6 +114,27 @@ export function speedPriorFor(modelID: string): number {
   return 0.55
 }
 
+function lookupReferenceModel(reference: ReferenceIndex, rawModelID: string) {
+  const modelID = rawModelID.toLowerCase()
+  const candidates = new Set<string>([
+    modelID,
+    modelID.replace(SPEED_SUFFIX, ""),
+    modelID.replace(EFFORT_SUFFIX, ""),
+    modelID.replace(SPEED_SUFFIX, "").replace(EFFORT_SUFFIX, ""),
+  ])
+  for (const candidate of [...candidates]) {
+    const dotVersion = candidate.replace(/(\d)-(\d)/g, "$1.$2")
+    const hyphenVersion = candidate.replace(/(\d)\.(\d)/g, "$1-$2")
+    candidates.add(dotVersion)
+    candidates.add(hyphenVersion)
+  }
+  for (const candidate of candidates) {
+    const found = reference.byModel.get(candidate)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
 function resolvePrice(model: CatalogModel, reference: ReferenceIndex): ResolvedPrice {
   const host = model.costPerMTok
   if (host.output > 0) {
@@ -120,10 +143,7 @@ function resolvePrice(model: CatalogModel, reference: ReferenceIndex): ResolvedP
       source: "host",
     }
   }
-  const modelID = model.modelID.toLowerCase()
-  const byModel =
-    reference.byModel.get(modelID)?.price ??
-    reference.byModel.get(modelID.replace(SPEED_SUFFIX, ""))?.price
+  const byModel = lookupReferenceModel(reference, model.modelID)?.price
   if (byModel !== undefined) return { price: byModel, source: "model" }
   const family = model.family?.toLowerCase()
   const byFamily = family === undefined ? undefined : reference.byFamily.get(family)

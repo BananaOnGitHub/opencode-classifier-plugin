@@ -42,6 +42,24 @@ function timeLeftShareOf(window: QuotaWindow, now: number): number | undefined {
   return clamp01((resetAt - now) / (window.windowSecs * 1000))
 }
 
+/**
+ * Share of a window's capacity that exceeds steady-burn pace and will expire
+ * unused at reset unless spent faster, weighted by how close the reset is.
+ *
+ * @param window Quota window with consumption, length, and reset timestamp.
+ * @param now Current time in epoch milliseconds.
+ * @returns 0..1. Zero when behind/on pace, or when duration/reset is unknown.
+ */
+export function expiringShareOf(window: QuotaWindow, now: number): number {
+  const used = window.usedPercent
+  if (used === null || !Number.isFinite(used)) return 0
+  const timeLeft = timeLeftShareOf(window, now)
+  if (timeLeft === undefined) return 0
+  const remaining = clamp01(1 - used / 100)
+  if (remaining <= timeLeft) return 0
+  return clamp01((remaining - timeLeft) * (1 - timeLeft))
+}
+
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0
   return Math.min(1, Math.max(0, value))

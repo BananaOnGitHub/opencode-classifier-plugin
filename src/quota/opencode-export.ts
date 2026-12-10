@@ -3,6 +3,8 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { parse as parseJsonc, type ParseError } from "jsonc-parser"
 import type { ModelRef } from "../types.ts"
+import type { ActiveSubscription, PoolPressure, QuotaLedger, QuotaPoolState, QuotaWindow } from "../routing/contracts.ts"
+import { paceHeadroomOf } from "../routing/pace.ts"
 
 export type QuotaStatus = "available" | "unrestricted" | "reserved" | "exhausted" | "unknown" | "stale" | "unavailable"
 
@@ -289,6 +291,180 @@ function finite(value: unknown): number | undefined {
 
 function validEpochSeconds(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 8_640_000_000
+}
+
+export interface ExportQuotaLedger extends QuotaLedger {
+  poolIDFor(model: ModelRef): string
+  snapshotFor(model: ModelRef): ModelQuotaSnapshot
+}
+
+/**
+ * Build a {@link QuotaLedger} backed directly by an already-read schema-v3
+ * export document, preserving Phase 2's fail-closed eligibility, family
+ * scoping, and reserve semantics while exposing multi-window pace data.
+ */
+export function createExportQuotaLedger(
+  raw: unknown,
+  models: readonly ModelRef[],
+  options: QuotaExportOptions,
+): ExportQuotaLedger {
+  const now = options.now ?? Date.now()
+  const snapshots = new Map<string, ModelQuotaSnapshot>()
+  const poolStates = new Map<string, QuotaPoolState>()
+  const poolPressures = new Map<string, PoolPressure>()
+
+  for (const model of models) {
+    const ref = modelKey(model)
+    const snapshot = quotaForModel(raw, model, options)
+    snapshots.set(ref, snapshot)
+    const poolID = poolIDForSnapshot(snapshot, model.id)
+    if (!poolStates.has(poolID)) {
+      const state = toPoolState(poolID, snapshot)
+      poolStates.set(poolID, state)
+      poolPressures.set(poolID, toPoolPressure(poolID, snapshot, state, now))
+    }
+  }
+
+  return {
+    poolIDFor(model) {
+      const cached = snapshots.get(modelKey(model))
+      const snapshot = cached ?? quotaForModel(raw, model, options)
+      return poolIDForSnapshot(snapshot, model.id)
+    },
+    snapshotFor(model) {
+      const key = modelKey(model)
+      const cached = snapshots.get(key)
+      if (cached) return cached
+      const snapshot = quotaForModel(raw, model, options)
+      snapshots.set(key, snapshot)
+      return snapshot
+    },
+    pools() {
+      return [...poolStates.values()]
+    },
+    pool(poolID, modelID) {
+      if (modelID !== undefined) {
+        for (const [key, snapshot] of snapshots) {
+          if (key.slice(key.indexOf("/") + 1) === modelID && poolIDForSnapshot(snapshot, modelID) === poolID) {
+            return toPoolState(poolID, snapshot)
+          }
+        }
+      }
+      return poolStates.get(poolID)
+    },
+    pressure(poolID, modelID) {
+      if (modelID !== undefined) {
+        for (const [key, snapshot] of snapshots) {
+          if (key.slice(key.indexOf("/") + 1) === modelID && poolIDForSnapshot(snapshot, modelID) === poolID) {
+            const state = toPoolState(poolID, snapshot)
+            return toPoolPressure(poolID, snapshot, state, now)
+          }
+        }
+      }
+      return poolPressures.get(poolID) ?? {
+        poolID,
+        known: false,
+        worstUsedPercent: null,
+        headroomRatio: null,
+        status: "unknown",
+        nextResetAt: null,
+      }
+    },
+    subscriptions(): readonly ActiveSubscription[] {
+      const seen = new Map<string, ActiveSubscription>()
+      for (const snapshot of snapshots.values()) {
+        if (snapshot.status !== "available" && snapshot.status !== "unrestricted") continue
+        if (!seen.has(snapshot.exportProviderID)) {
+          seen.set(snapshot.exportProviderID, {
+            id: snapshot.exportProviderID,
+            label: snapshot.exportProviderID,
+            requireOAuth: snapshot.exportProviderID !== "google-agy",
+          })
+        }
+      }
+      return [...seen.values()]
+    },
+    async refresh() {},
+    dispose() {},
+  }
+}
+
+function modelKey(model: ModelRef): string {
+  return `${model.providerID}/${model.id}`
+}
+
+function poolIDForSnapshot(snapshot: ModelQuotaSnapshot, modelID: string): string {
+  if (snapshot.exportProviderID !== "google-agy") return snapshot.exportProviderID
+  const lower = modelID.toLowerCase()
+  if (lower.includes("gemini")) return "google-agy:gemini"
+  if (/claude|\bgpt\b/.test(lower)) return "google-agy:claude_gpt"
+  return `google-agy:${lower}`
+}
+
+function toPoolState(poolID: string, snapshot: ModelQuotaSnapshot): QuotaPoolState {
+  const isUnrestricted = snapshot.status === "unrestricted"
+  const windows: QuotaWindow[] = isUnrestricted
+    ? [{
+        id: snapshot.windows[0]?.id ?? `${poolID}.unlimited`,
+        label: snapshot.windows[0]?.label ?? "Unlimited",
+        windowSecs: null,
+        usedPercent: 0,
+        resetsAt: null,
+        dimension: "inference",
+      }]
+    : snapshot.windows.map((window) => ({
+        id: window.id,
+        label: window.label,
+        windowSecs: window.durationSeconds,
+        usedPercent: window.remainingPercent === null ? null : Math.max(0, Math.min(100, 100 - window.remainingPercent)),
+        resetsAt: window.resetsAt,
+        dimension: "inference" as const,
+      }))
+  const status: QuotaPoolState["status"] =
+    snapshot.status === "available" || snapshot.status === "unrestricted"
+      ? "available"
+      : snapshot.status === "exhausted" || snapshot.status === "reserved"
+        ? "exhausted"
+        : snapshot.status === "stale"
+          ? "stale"
+          : "unknown"
+  return {
+    poolID,
+    label: poolID,
+    status,
+    windows,
+    fetchedAt: snapshot.fetchedAt === null ? null : new Date(snapshot.fetchedAt).toISOString(),
+    error: status === "available" ? null : snapshot.reason,
+  }
+}
+
+function toPoolPressure(
+  poolID: string,
+  snapshot: ModelQuotaSnapshot,
+  state: QuotaPoolState,
+  now: number,
+): PoolPressure {
+  const known = snapshot.status === "available" || snapshot.status === "unrestricted"
+  const consumed = state.windows
+    .map((w) => w.usedPercent)
+    .filter((v): v is number => v !== null && Number.isFinite(v))
+  const worstUsedPercent = consumed.length === 0 ? null : Math.max(...consumed)
+  const headrooms = state.windows
+    .filter((w) => w.usedPercent !== null && Number.isFinite(w.usedPercent))
+    .map((w) => paceHeadroomOf(w, now))
+  const headroomRatio = !known ? null : snapshot.status === "unrestricted" ? 1 : (headrooms.length === 0 ? null : Math.min(...headrooms))
+  const resets = state.windows
+    .map((w) => w.resetsAt)
+    .filter((r): r is string => r !== null)
+    .sort()
+  return {
+    poolID,
+    known,
+    worstUsedPercent,
+    headroomRatio,
+    status: state.status,
+    nextResetAt: resets[0] ?? null,
+  }
 }
 
 function clamp(value: number, min: number, max: number): number {

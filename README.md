@@ -2,16 +2,38 @@
 
 ## Auto routing for OpenCode V2
 
-On **OpenCode 2.5.1+**, configure an ordered model list in
+On **OpenCode 2.5.1+**, configure `routing.models` in
 [`opencode.example.jsonc`](opencode.example.jsonc). For a local checkout, use
 `"package": "./path/to/opencode-classifier-plugin"` relative to the project
-configuration file. Replace the example model IDs with those in your model
-picker. Each entry is `provider/model` or `provider/model#variant`.
+configuration file. You can list explicit `provider/model` or
+`provider/model#variant` entries in `candidates`, use provider wildcards
+(`"openai/*"`, `"*"`), or set `"discover": true` to discover all eligible
+subscription models and reasoning variants directly from OpenCode's live
+catalog.
 
-Select **Model Router → Auto** in the picker. Auto keeps its current model
-while it is eligible, then picks the first eligible model in the list. It
-checks model availability and variants against OpenCode's live catalog on
-each routed prompt and uses OpenCode's native model switch in the same session.
+Select **Model Router → Auto** in the picker. On each routed prompt, Auto:
+1. Classifies the prompt and active session context locally and deterministically
+   (`classifier: "local"` by default; no external inference or classifier calls)
+   for complexity, coding/research signals, reasoning effort, context size, and
+   tool/vision needs.
+2. Enforces Phase 2 quota eligibility and provider connection checks as hard
+   constraints, then scores eligible models by quality tier, task capability fit,
+   pace-adjusted quota pressure across simultaneous windows, expiring capacity
+   near reset, speed fit (for fast tasks), and session stickiness.
+3. Applies configurable switching hysteresis (`stickiness.switchThreshold`),
+   context reprocessing/cache-loss friction (`stickiness.cacheFriction`), and
+   extra Antigravity ACP handoff friction (`stickiness.acpSwitchPenalty`),
+   while allowing same-model effort variant changes without cross-provider
+   switching.
+4. Stores structured routing explanations locally per session (including
+   candidate scores, score breakdowns, exclusions, effort, quota pressure, and
+   stickiness) and logs them when tracing is enabled.
+
+Model capability profiles come from curated entries, OpenCode's local
+`models.json` (`models.dev`) cache, live catalog metadata, measured step
+throughput, and optional user overrides in `routing.models.profiles` (keyed by
+`provider/model`, model ID, canonical ID, or glob).
+
 The picker shows the model doing the work; Auto stays active across turns and
 backend restarts. Pick another model or variant to leave Auto. Use `/auto-off`
 to keep the exact model and variant already in use, or pick **Auto** again to

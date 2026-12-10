@@ -21,8 +21,10 @@
  * from a log line alone.
  */
 
+import type { ModelQuotaSnapshot } from "../quota/opencode-export.ts"
 import type {
   CandidateReport,
+  CandidateScoreBreakdown,
   CapabilityTier,
   ModelProfile,
   PoolPressure,
@@ -41,7 +43,7 @@ import {
   effortMultiplierFor,
   type EstimateInput,
 } from "./estimate.ts"
-import { paceHeadroomOf } from "./pace.ts"
+import { expiringShareOf, paceHeadroomOf } from "./pace.ts"
 import { DEFAULT_MODEL_PROFILE } from "./profiles.ts"
 
 /** Reasoning effort rungs, weakest first. */
@@ -74,6 +76,23 @@ export interface SelectOptions {
   readonly maxCandidates: number
 }
 
+export interface StickinessConfig {
+  readonly enabled: boolean
+  readonly switchThreshold: number
+  readonly cacheFriction: number
+  readonly acpSwitchPenalty: number
+  readonly contextReferenceTokens: number
+}
+
+export interface ScoringWeightsConfig {
+  readonly qualitySurplus: number
+  readonly capabilityFit: number
+  readonly quotaPressure: number
+  readonly expiringQuota: number
+  readonly burnCost: number
+  readonly speedFit: number
+}
+
 /** Partial policy knobs; anything omitted falls back to {@link DEFAULT_SELECT_OPTIONS}. */
 export interface SelectOptionOverrides {
   readonly safetyMargin?: number
@@ -84,6 +103,18 @@ export interface SelectOptionOverrides {
    * time has no cache telemetry, so the default is `0`: never understate burn.
    */
   readonly cacheHitRatio?: number
+  /** Fail closed on non-available/unrestricted quota (Phase 2/3 V2 rule). */
+  readonly strictQuota?: boolean
+  /** Exact Phase 2 quota snapshots keyed by `"providerID/modelID"`. */
+  readonly quotaSnapshots?: Readonly<Record<string, ModelQuotaSnapshot>>
+  /** Active session incumbent for stickiness and cache/ACP switch friction. */
+  readonly incumbent?: { readonly providerID: string; readonly id: string; readonly variant?: string }
+  /** Stickiness and hysteresis parameters. */
+  readonly stickiness?: Partial<StickinessConfig>
+  /** Configurable scoring weights. */
+  readonly scoring?: Partial<ScoringWeightsConfig>
+  /** Explicit `#variant` pins keyed by `model.key`. */
+  readonly pinnedVariants?: Readonly<Record<string, string>>
 }
 
 /** Inputs of one routing decision. */
@@ -198,6 +229,25 @@ export const NEUTRAL_HEADROOM_RATIO = 0.5
  * is scored purely on correctness-per-quota.
  */
 export const SCORE_WEIGHT_SPEED_FIT = 0.25
+export const SCORE_WEIGHT_CAPABILITY_FIT = 0.35
+export const SCORE_WEIGHT_EXPIRING_QUOTA = 0.25
+
+export const DEFAULT_STICKINESS_CONFIG: StickinessConfig = {
+  enabled: true,
+  switchThreshold: 0.15,
+  cacheFriction: 0.2,
+  acpSwitchPenalty: 0.15,
+  contextReferenceTokens: 50_000,
+}
+
+export const DEFAULT_SCORING_WEIGHTS: ScoringWeightsConfig = {
+  qualitySurplus: SCORE_WEIGHT_QUALITY_SURPLUS,
+  capabilityFit: SCORE_WEIGHT_CAPABILITY_FIT,
+  quotaPressure: SCORE_WEIGHT_QUOTA_PRESSURE,
+  expiringQuota: SCORE_WEIGHT_EXPIRING_QUOTA,
+  burnCost: SCORE_WEIGHT_BURN_COST,
+  speedFit: SCORE_WEIGHT_SPEED_FIT,
+}
 
 /**
  * Every weight of the scoring formula, gathered for auditing a route.
@@ -208,7 +258,9 @@ export const SCORE_WEIGHT_SPEED_FIT = 0.25
  */
 export const SCORE_WEIGHTS = {
   qualitySurplus: SCORE_WEIGHT_QUALITY_SURPLUS,
+  capabilityFit: SCORE_WEIGHT_CAPABILITY_FIT,
   quotaPressure: SCORE_WEIGHT_QUOTA_PRESSURE,
+  expiringQuota: SCORE_WEIGHT_EXPIRING_QUOTA,
   burnCost: SCORE_WEIGHT_BURN_COST,
   unknownQuota: SCORE_PENALTY_UNKNOWN_QUOTA,
   poolPreservation: SCORE_WEIGHT_POOL_PRESERVATION,
@@ -237,11 +289,15 @@ interface PoolUsage {
   readonly windowLabel: string | null
   readonly usedPercent: number | null
   readonly headroomRatio: number | null
+  readonly expiringShare: number
 }
 
 /** Everything the policy knows about one pool. */
 interface PoolQuota {
   readonly status: PoolPressure["status"]
+  readonly snapshotStatus?: ModelQuotaSnapshot["status"]
+  readonly snapshotReason?: string
+  readonly reserveFraction?: number
   readonly known: boolean
   readonly headroomRatio: number | null
   readonly usage: PoolUsage
@@ -254,16 +310,24 @@ interface Evaluation {
   readonly rejection: string | null
   readonly variant: string | undefined
   readonly effort: Effort
+  readonly sticky: boolean
   readonly costUsd: number
   readonly windowPressure: number | null
   readonly quota: PoolQuota
   readonly justification: string
   readonly score: number
+  readonly scoreBreakdown: CandidateScoreBreakdown
 }
 
 /** Policy knobs after defaults are applied. */
 interface ResolvedSelectOptions extends SelectOptions {
   readonly cacheHitRatio: number
+  readonly strictQuota: boolean
+  readonly quotaSnapshots: Readonly<Record<string, ModelQuotaSnapshot>> | undefined
+  readonly incumbent: SelectOptionOverrides["incumbent"]
+  readonly stickiness: StickinessConfig
+  readonly scoring: ScoringWeightsConfig
+  readonly pinnedVariants: Readonly<Record<string, string>> | undefined
 }
 
 const NO_USAGE: PoolUsage = {
@@ -271,6 +335,7 @@ const NO_USAGE: PoolUsage = {
   windowLabel: null,
   usedPercent: null,
   headroomRatio: null,
+  expiringShare: 0,
 }
 
 /**
@@ -301,7 +366,7 @@ export function selectModel(
   )
   const decided = [...evaluations.filter(isRejected), ...kept, ...capped]
   const reports = decided.map((evaluation) => reportFor(evaluation, winner)).sort(compareReports)
-  return decisionFor(winner, reports)
+  return decisionFor(winner, reports, options.incumbent)
 }
 
 /**
@@ -397,6 +462,89 @@ export function isCuratedProfile(profile: ModelProfile): boolean {
   return profile.source !== DEFAULT_MODEL_PROFILE.source
 }
 
+export interface RoutingExplanation {
+  readonly selected: {
+    readonly ref: string
+    readonly variant?: string
+    readonly effort?: Effort
+    readonly tier: CapabilityTier
+    readonly poolID: string
+    readonly score: number
+    readonly scoreBreakdown?: CandidateScoreBreakdown
+  } | null
+  readonly reason: string
+  readonly summary: string
+  readonly incumbent: { readonly providerID: string; readonly id: string; readonly variant?: string } | null
+  readonly relaxedFrom: CapabilityTier | null
+  readonly classification: {
+    readonly complexity: TaskRequirements["complexity"]
+    readonly tier: CapabilityTier
+    readonly maxEffort: Effort
+    readonly coding?: number
+    readonly research: number
+    readonly deepReasoning: number
+    readonly highRisk: number
+    readonly needsTools: boolean
+    readonly needsVision: boolean
+    readonly estimatedInputTokens: number
+    readonly source: "local" | "external"
+    readonly signals: readonly string[]
+  }
+  readonly candidates: readonly CandidateReport[]
+  readonly exclusions: readonly {
+    readonly ref: string
+    readonly reason: string
+    readonly quotaStatus: CandidateReport["quotaStatus"]
+  }[]
+}
+
+/**
+ * Produce a structured, locally inspectable diagnostic report for one decision.
+ */
+export function buildRoutingExplanation(
+  decision: RoutingDecision,
+  requirements: TaskRequirements,
+): RoutingExplanation {
+  const winnerReport = decision.selected
+    ? decision.considered.find((entry) => entry.ref === decision.selected?.ref && entry.eligible)
+    : undefined
+  return {
+    selected: decision.selected
+      ? {
+          ref: decision.selected.ref,
+          ...(decision.variant !== undefined ? { variant: decision.variant } : {}),
+          ...(winnerReport?.effort !== undefined ? { effort: winnerReport.effort } : {}),
+          tier: decision.selected.profile.tier,
+          poolID: decision.selected.route.poolID,
+          score: winnerReport?.score ?? 0,
+          ...(winnerReport?.scoreBreakdown !== undefined ? { scoreBreakdown: winnerReport.scoreBreakdown } : {}),
+        }
+      : null,
+    reason: decision.reason,
+    summary: explainDecision(decision),
+    incumbent: decision.incumbent ?? null,
+    relaxedFrom: decision.relaxedFrom ?? null,
+    classification: {
+      complexity: requirements.complexity,
+      tier: requirements.tier,
+      maxEffort: requirements.maxEffort,
+      ...(requirements.coding !== undefined ? { coding: requirements.coding } : {}),
+      research: requirements.research,
+      deepReasoning: requirements.deepReasoning,
+      highRisk: requirements.highRisk,
+      needsTools: requirements.needsTools,
+      needsVision: requirements.needsVision,
+      estimatedInputTokens: requirements.estimatedInputTokens,
+      source: requirements.classificationSource ?? "local",
+      signals: requirements.signals ?? [],
+    },
+    candidates: decision.considered,
+    exclusions: decision.considered
+      .filter((entry) => !entry.eligible)
+      .map((entry) => ({ ref: entry.ref, reason: entry.reason, quotaStatus: entry.quotaStatus })),
+  }
+}
+
 /**
  * One-line human summary of a decision, for logs and `/autopilot explain`.
  *
@@ -440,6 +588,28 @@ function resolveSelectOptions(overrides: SelectOptionOverrides): ResolvedSelectO
       Math.trunc(overrides.maxCandidates ?? DEFAULT_SELECT_OPTIONS.maxCandidates),
     ),
     cacheHitRatio: ratioOr(overrides.cacheHitRatio, ASSUMED_CACHE_HIT_RATIO),
+    strictQuota: overrides.strictQuota ?? false,
+    quotaSnapshots: overrides.quotaSnapshots,
+    incumbent: overrides.incumbent,
+    stickiness: {
+      enabled: overrides.stickiness?.enabled ?? DEFAULT_STICKINESS_CONFIG.enabled,
+      switchThreshold: nonNegOr(overrides.stickiness?.switchThreshold, DEFAULT_STICKINESS_CONFIG.switchThreshold),
+      cacheFriction: nonNegOr(overrides.stickiness?.cacheFriction, DEFAULT_STICKINESS_CONFIG.cacheFriction),
+      acpSwitchPenalty: nonNegOr(overrides.stickiness?.acpSwitchPenalty, DEFAULT_STICKINESS_CONFIG.acpSwitchPenalty),
+      contextReferenceTokens: Math.max(
+        1_000,
+        Math.trunc(overrides.stickiness?.contextReferenceTokens ?? DEFAULT_STICKINESS_CONFIG.contextReferenceTokens),
+      ),
+    },
+    scoring: {
+      qualitySurplus: nonNegOr(overrides.scoring?.qualitySurplus, DEFAULT_SCORING_WEIGHTS.qualitySurplus),
+      capabilityFit: nonNegOr(overrides.scoring?.capabilityFit, DEFAULT_SCORING_WEIGHTS.capabilityFit),
+      quotaPressure: nonNegOr(overrides.scoring?.quotaPressure, DEFAULT_SCORING_WEIGHTS.quotaPressure),
+      expiringQuota: nonNegOr(overrides.scoring?.expiringQuota, DEFAULT_SCORING_WEIGHTS.expiringQuota),
+      burnCost: nonNegOr(overrides.scoring?.burnCost, DEFAULT_SCORING_WEIGHTS.burnCost),
+      speedFit: nonNegOr(overrides.scoring?.speedFit, DEFAULT_SCORING_WEIGHTS.speedFit),
+    },
+    pinnedVariants: overrides.pinnedVariants,
   }
 }
 
@@ -449,12 +619,24 @@ function firstRejection(
   requirements: TaskRequirements,
   requiredEffort: Effort,
   quota: PoolQuota,
+  options: ResolvedSelectOptions,
 ): string | null {
   return (
-    capabilityRejection(model, requirements, requiredEffort) ??
+    pinnedVariantRejection(model, options) ??
+    capabilityRejection(model, requirements, requiredEffort, options) ??
     qualityRejection(model, requirements) ??
-    quotaRejection(model, quota)
+    quotaRejection(model, quota, options)
   )
+}
+
+function pinnedVariantRejection(
+  model: RoutableModel,
+  options: ResolvedSelectOptions,
+): string | null {
+  const pinned = options.pinnedVariants?.[model.key] ?? options.pinnedVariants?.[model.ref]
+  if (pinned === undefined) return null
+  if (model.catalog.variantIDs.includes(pinned)) return null
+  return `configured reasoning variant #${pinned} is unavailable for ${model.ref}`
 }
 
 /** Gate 1: can the model do the task at all. */
@@ -462,6 +644,7 @@ function capabilityRejection(
   model: RoutableModel,
   requirements: TaskRequirements,
   requiredEffort: Effort,
+  options: ResolvedSelectOptions,
 ): string | null {
   if (requirements.needsTools && !model.catalog.tools) {
     return `needs tools but capabilities.tools=false for ${model.ref}`
@@ -536,8 +719,21 @@ function qualityRejection(
   return null
 }
 
-/** Gate 3: an exhausted pool cannot be spent, whatever the model offers. */
-function quotaRejection(model: RoutableModel, quota: PoolQuota): string | null {
+/** Gate 3: an exhausted pool (or any non-safe pool under strictQuota) cannot be spent. */
+function quotaRejection(
+  model: RoutableModel,
+  quota: PoolQuota,
+  options: ResolvedSelectOptions,
+): string | null {
+  if (quota.snapshotStatus !== undefined) {
+    if (quota.snapshotStatus === "available" || quota.snapshotStatus === "unrestricted") {
+      return null
+    }
+    return quota.snapshotReason ?? `quota ${quota.snapshotStatus} for ${model.ref}`
+  }
+  if (options.strictQuota && quota.status !== "available") {
+    return `pool ${model.route.poolID} ${quota.status} (${windowClause(model, quota)})`
+  }
   if (quota.status !== "exhausted") {
     return null
   }
@@ -552,27 +748,34 @@ function evaluateCandidate(
   tightestPoolID: QuotaPoolID | null,
 ): Evaluation {
   const requirements = input.requirements
-  const quota = readPoolQuota(input.ledger, model.route.poolID, model.catalog.modelID, input.now ?? Date.now())
+  const now = input.now ?? Date.now()
+  const snapshot = options.quotaSnapshots?.[`${model.catalog.providerID}/${model.catalog.modelID}`]
+  const quota = readPoolQuota(input.ledger, model.route.poolID, model.catalog.modelID, now, snapshot)
   const requiredEffort = requiredEffortFor(requirements, options.thresholds)
   const effort = cheapestEffortAtLeast(requiredEffort, requirements.maxEffort)
-  const variant = resolveEffortVariant(model, effort)
+  const pinned = options.pinnedVariants?.[model.key] ?? options.pinnedVariants?.[model.ref]
+  const variant = pinned ?? resolveEffortVariant(model, effort)
   const baseCostUsd = estimateCostUsd(model, estimateInputOf(requirements, options, 1))
   const costUsd = estimateCostUsd(
     model,
     estimateInputOf(requirements, options, effortMultiplierFor(model, variant)),
   )
   const windowPressure = windowPressureOf(model, variant, baseCostUsd, quota)
-  const justification = justificationOf(model, requirements, effort, variant, quota)
+  const sticky = isIncumbentModel(model, options.incumbent)
+  const scoreBreakdown = scoreCandidate(model, quota, windowPressure, costUsd, requirements, options, tightestPoolID)
+  const justification = justificationOf(model, requirements, effort, variant, quota, sticky, scoreBreakdown.switchPenalty)
   return {
     model,
-    rejection: firstRejection(model, requirements, requiredEffort, quota),
+    rejection: firstRejection(model, requirements, requiredEffort, quota, options),
     variant,
     effort,
+    sticky,
     costUsd,
     windowPressure,
     quota,
     justification,
-    score: scoreCandidate(model, quota, windowPressure, costUsd, requirements, options, tightestPoolID),
+    score: scoreBreakdown.total,
+    scoreBreakdown,
   }
 }
 
@@ -606,11 +809,11 @@ function windowPressureOf(
 }
 
 /**
- * Combine the five policy terms.
+ * Combine the policy terms into a transparent breakdown.
  *
- * Positive: quality surplus. Negative: quota pressure, burn, confidence and
- * pool preservation, plus the crossing penalty for a task predicted to eat
- * through the safety margin.
+ * Positive: quality surplus, task capability fit, expiring subscription capacity,
+ * and speed fit (when requested). Negative: quota pressure, burn, unknown quota
+ * confidence, pool preservation, margin crossing, and switching friction.
  */
 function scoreCandidate(
   model: RoutableModel,
@@ -620,28 +823,104 @@ function scoreCandidate(
   requirements: TaskRequirements,
   options: ResolvedSelectOptions,
   tightestPoolID: QuotaPoolID | null,
-): number {
-  const unknownQuota = isUnknownQuota(quota)
-  const headroom = quota.usage.headroomRatio ?? (unknownQuota ? NEUTRAL_HEADROOM_RATIO : 1)
-  const reserve = headroom - options.safetyMargin
-  const poolPressure = clamp01(1 - reserve)
+): CandidateScoreBreakdown {
+  const unrestricted = quota.snapshotStatus === "unrestricted"
+  const unknownQuota = !unrestricted && isUnknownQuota(quota)
+  const reserveFloor = quota.reserveFraction ?? options.safetyMargin
+  const headroom = unrestricted
+    ? 1
+    : (quota.usage.headroomRatio ?? (unknownQuota ? NEUTRAL_HEADROOM_RATIO : 1))
+  const reserve = unrestricted ? 1 : headroom - reserveFloor
+  const poolPressure = unrestricted ? 0 : clamp01(1 - reserve)
   const predictedPressure =
-    windowPressure === null ? 0 : clamp01(windowPressure) * PRESSURE_FROM_PREDICTED_TASK
+    unrestricted || windowPressure === null ? 0 : clamp01(windowPressure) * PRESSURE_FROM_PREDICTED_TASK
   const pressureTerm = clamp01(poolPressure + predictedPressure)
-  const crossesMargin = windowPressure !== null && (reserve <= 0 || windowPressure > reserve)
-  const qualityTerm = qualitySurplus(model.profile.tier, requirements.tier)
+  const crossesMargin = !unrestricted && windowPressure !== null && (reserve <= 0 || windowPressure > reserve)
+  const qualityTerm = requirements.prefersSpeed ? 0 : qualitySurplus(model.profile.tier, requirements.tier)
+  const capabilityTerm = capabilityFitScore(model.profile, requirements)
+  const expiringTerm = unrestricted ? 0 : quota.usage.expiringShare
   const burnTerm = clamp01(costUsd / BURN_REFERENCE_USD)
-  const preservation = preservationPenalty(model.route.poolID, tightestPoolID, quota.usage.headroomRatio)
+  const preservation = unrestricted ? 0 : preservationPenalty(model.route.poolID, tightestPoolID, quota.usage.headroomRatio)
   const speedTerm = requirements.prefersSpeed ? clamp01(model.profile.speed) : 0
-  return (
-    SCORE_WEIGHT_QUALITY_SURPLUS * qualityTerm -
-    SCORE_WEIGHT_QUOTA_PRESSURE * pressureTerm -
-    SCORE_WEIGHT_BURN_COST * burnTerm -
-    SCORE_PENALTY_UNKNOWN_QUOTA * (unknownQuota ? 1 : 0) -
-    SCORE_WEIGHT_POOL_PRESERVATION * preservation -
-    SCORE_PENALTY_MARGIN_CROSSING * (crossesMargin ? 1 : 0) +
-    SCORE_WEIGHT_SPEED_FIT * speedTerm
+  const switchPenalty = switchPenaltyFor(model, requirements, options)
+
+  const qualityScore = options.scoring.qualitySurplus * qualityTerm
+  const capabilityScore = options.scoring.capabilityFit * capabilityTerm
+  const quotaPressurePenalty = options.scoring.quotaPressure * pressureTerm
+  const expiringBonus = options.scoring.expiringQuota * expiringTerm
+  const burnCostPenalty = options.scoring.burnCost * burnTerm
+  const unknownQuotaPenalty = SCORE_PENALTY_UNKNOWN_QUOTA * (unknownQuota ? 1 : 0)
+  const poolPreservationPenalty = SCORE_WEIGHT_POOL_PRESERVATION * preservation
+  const marginCrossingPenalty = SCORE_PENALTY_MARGIN_CROSSING * (crossesMargin ? 1 : 0)
+  const speedFitBonus = options.scoring.speedFit * speedTerm
+
+  const total =
+    qualityScore +
+    capabilityScore -
+    quotaPressurePenalty +
+    expiringBonus -
+    burnCostPenalty -
+    unknownQuotaPenalty -
+    poolPreservationPenalty -
+    marginCrossingPenalty +
+    speedFitBonus -
+    switchPenalty
+
+  return {
+    qualitySurplus: qualityScore,
+    capabilityFit: capabilityScore,
+    quotaPressure: quotaPressurePenalty,
+    expiringBonus,
+    burnCost: burnCostPenalty,
+    unknownQuota: unknownQuotaPenalty,
+    poolPreservation: poolPreservationPenalty,
+    marginCrossing: marginCrossingPenalty,
+    speedFit: speedFitBonus,
+    switchPenalty,
+    total,
+  }
+}
+
+function capabilityFitScore(profile: ModelProfile, requirements: TaskRequirements): number {
+  const codingW = requirements.coding ?? (requirements.needsTools ? 0.6 : 0.2)
+  const reasoningW = Math.max(requirements.deepReasoning, requirements.needsReasoning ? 0.5 : 0.15)
+  const researchW = Math.max(requirements.research, 0.15)
+  const toolW = requirements.needsTools ? 0.4 : 0
+  const sum = codingW + reasoningW + researchW + toolW
+  if (sum <= 0) return 0
+  const weighted =
+    clamp01(profile.coding) * codingW +
+    clamp01(profile.reasoning) * reasoningW +
+    clamp01(profile.research) * researchW +
+    clamp01(profile.toolUse) * toolW
+  return clamp01(weighted / sum)
+}
+
+function isIncumbentModel(
+  model: RoutableModel,
+  incumbent: ResolvedSelectOptions["incumbent"],
+): boolean {
+  return Boolean(
+    incumbent &&
+      model.catalog.providerID === incumbent.providerID &&
+      model.catalog.modelID === incumbent.id,
   )
+}
+
+function switchPenaltyFor(
+  model: RoutableModel,
+  requirements: TaskRequirements,
+  options: ResolvedSelectOptions,
+): number {
+  if (!options.stickiness.enabled || !options.incumbent) return 0
+  if (isIncumbentModel(model, options.incumbent)) return 0
+  const contextRatio = clamp01(requirements.estimatedInputTokens / options.stickiness.contextReferenceTokens)
+  const cacheLoss = options.stickiness.cacheFriction * contextRatio
+  const involvesAcp =
+    model.catalog.providerID === "antigravity-acp" ||
+    options.incumbent.providerID === "antigravity-acp"
+  const acpLoss = involvesAcp ? options.stickiness.acpSwitchPenalty : 0
+  return options.stickiness.switchThreshold + cacheLoss + acpLoss
 }
 
 /** Quality above the floor, normalized so one full tier step is worth 1. */
@@ -669,7 +948,13 @@ function isUnknownQuota(quota: PoolQuota): boolean {
 }
 
 /** Read one pool defensively: a throwing ledger is unknown quota, not a crash. */
-function readPoolQuota(ledger: QuotaLedger, poolID: QuotaPoolID, modelID: string, now: number): PoolQuota {
+function readPoolQuota(
+  ledger: QuotaLedger,
+  poolID: QuotaPoolID,
+  modelID: string,
+  now: number,
+  snapshot?: ModelQuotaSnapshot,
+): PoolQuota {
   let state: QuotaPoolState | undefined
   let pressure: PoolPressure | undefined
   let lookupError: string | null = null
@@ -688,6 +973,11 @@ function readPoolQuota(ledger: QuotaLedger, poolID: QuotaPoolID, modelID: string
   }
   return {
     status: pressure?.status ?? "unknown",
+    ...(snapshot ? {
+      snapshotStatus: snapshot.status,
+      snapshotReason: snapshot.reason,
+      reserveFraction: snapshot.reservePercent / 100,
+    } : {}),
     known: pressure?.known ?? false,
     headroomRatio: pressure?.headroomRatio ?? null,
     usage: tightestWindowUsage(state, now),
@@ -714,11 +1004,14 @@ function tightestWindowUsage(state: QuotaPoolState | undefined, now: number): Po
   if (tightest === undefined || tightest.usedPercent === null) {
     return NO_USAGE
   }
+  const expiringShares = windows.map((window) => expiringShareOf(window, now))
+  const expiringShare = expiringShares.length === 0 ? 0 : Math.min(...expiringShares)
   return {
     windowID: tightest.id,
     windowLabel: tightest.label,
     usedPercent: tightest.usedPercent,
     headroomRatio: paceHeadroomOf(tightest, now),
+    expiringShare,
   }
 }
 
@@ -806,12 +1099,15 @@ function justificationOf(
   effort: Effort,
   variant: string | undefined,
   quota: PoolQuota,
+  sticky = false,
+  switchPenalty = 0,
 ): string {
   const variantClause = variant === undefined ? "host default effort" : `#${variant}`
+  const stickyClause = sticky ? "; sticky incumbent" : switchPenalty > 0 ? `; switch friction -${switchPenalty.toFixed(2)}` : ""
   return (
     `${requirements.tier} floor met by ${model.profile.tier}` +
     `; effort ${effort} (${variantClause})` +
-    `; ${windowClause(model, quota)}`
+    `; ${windowClause(model, quota)}${stickyClause}`
   )
 }
 
@@ -819,6 +1115,9 @@ function justificationOf(
 function windowClause(model: RoutableModel, quota: PoolQuota): string {
   const poolID = model.route.poolID
   const usage = quota.usage
+  if (quota.snapshotStatus === "unrestricted") {
+    return `unlimited quota for pool ${poolID}`
+  }
   if (usage.windowLabel !== null && usage.usedPercent !== null) {
     return `${usage.windowLabel} window ${Math.round(usage.usedPercent)}% used`
   }
@@ -843,12 +1142,16 @@ function reportFor(evaluation: Evaluation, winner: Evaluation | undefined): Cand
     poolID: evaluation.model.route.poolID,
     eligible,
     reason: reportReason(evaluation, winner),
-    quotaStatus: evaluation.quota.status,
+    quotaStatus: evaluation.quota.snapshotStatus ?? evaluation.quota.status,
     headroomRatio: evaluation.quota.headroomRatio,
     estimatedCostUsd: evaluation.costUsd,
     estimatedPressure: evaluation.windowPressure,
     qualityTier: evaluation.model.profile.tier,
     score: eligible ? evaluation.score : 0,
+    effort: evaluation.effort,
+    ...(evaluation.variant !== undefined ? { variant: evaluation.variant } : {}),
+    sticky: evaluation.sticky,
+    scoreBreakdown: evaluation.scoreBreakdown,
   }
 }
 
@@ -870,15 +1173,21 @@ function reportReason(evaluation: Evaluation, winner: Evaluation | undefined): s
 function decisionFor(
   winner: Evaluation | undefined,
   reports: readonly CandidateReport[],
+  incumbent?: SelectOptionOverrides["incumbent"],
 ): RoutingDecision {
   if (winner === undefined) {
-    return { reason: noCandidateReason(reports), considered: reports }
+    return {
+      reason: noCandidateReason(reports),
+      considered: reports,
+      ...(incumbent ? { incumbent } : {}),
+    }
   }
   return {
     selected: winner.model,
     ...(winner.variant === undefined ? {} : { variant: winner.variant }),
     reason: winner.justification,
     considered: reports,
+    ...(incumbent ? { incumbent } : {}),
   }
 }
 
@@ -970,6 +1279,11 @@ function compareText(left: string, right: string): number {
     return 0
   }
   return left < right ? -1 : 1
+}
+
+function nonNegOr(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return fallback
+  return value
 }
 
 function ratioOr(value: number | undefined, fallback: number): number {

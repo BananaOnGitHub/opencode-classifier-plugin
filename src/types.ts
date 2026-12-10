@@ -26,15 +26,63 @@ export interface DecisionOptions {
   retries?: number
 }
 
+export interface ModelProfileOverride {
+  tier?: "economy" | "balanced" | "advanced"
+  coding?: number
+  reasoning?: number
+  research?: number
+  toolUse?: number
+  speed?: number
+  effortCost?: Record<string, number>
+  costPerMTok?: {
+    input?: number
+    output?: number
+    cacheRead?: number
+    cacheWrite?: number
+  }
+}
+
+export interface StickinessOptions {
+  /** Keep the incumbent model unless a challenger exceeds the switching friction. */
+  enabled?: boolean
+  /** Base score advantage a challenger needs to justify switching away from the incumbent. */
+  switchThreshold?: number
+  /** Additional friction scaled by active context size for prompt-cache loss & reprocessing. */
+  cacheFriction?: number
+  /** Additional friction when switching into or out of Antigravity ACP mid-session. */
+  acpSwitchPenalty?: number
+  /** Context token count at which cacheFriction reaches full weight. */
+  contextReferenceTokens?: number
+}
+
+export interface ScoringWeightsOptions {
+  qualitySurplus?: number
+  capabilityFit?: number
+  quotaPressure?: number
+  expiringQuota?: number
+  burnCost?: number
+  speedFit?: number
+}
+
 /**
- * V2 Auto routing uses an ordered list checked against the live host catalog.
+ * V2 Auto routing uses live catalog discovery and/or an ordered candidate list.
  * V1 retains the legacy subscription discovery and quota settings.
  */
 export interface ModelRoutingOptions {
   /** Switch for subscription model routing. */
   enabled?: boolean
-  /** V2 only: ordered allowlist of native `provider/model` or `provider/model#variant` refs. */
+  /** V2 only: discover all eligible live catalog models on supported subscription providers. */
+  discover?: boolean
+  /** Task classification mode: local deterministic by default; external requires decision.enabled. */
+  classifier?: "local" | "external"
+  /** V2 only: allowlist of native `provider/model` or `provider/model#variant` (or `provider/*`) refs. */
   candidates?: string[]
+  /** Configurable model capability profile overrides keyed by ref, model ID, or glob. */
+  profiles?: Record<string, ModelProfileOverride>
+  /** Session stickiness & cache-aware switching hysteresis. */
+  stickiness?: StickinessOptions
+  /** Optional scoring weight overrides. */
+  scoring?: ScoringWeightsOptions
   /** Share of a quota window the router refuses to spend. */
   safetyMargin?: number
   /**
@@ -186,7 +234,12 @@ export interface ResolvedOptions {
   routing: {
     models: {
       enabled: boolean
+      discover: boolean
+      classifier: "local" | "external"
       candidates: string[]
+      profiles: Record<string, ModelProfileOverride>
+      stickiness: Required<StickinessOptions>
+      scoring: Required<ScoringWeightsOptions>
       safetyMargin: number
       exclude: string[]
       providerPools: Record<string, string>

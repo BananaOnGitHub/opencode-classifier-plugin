@@ -187,7 +187,7 @@ export interface QuotaLedger {
   dispose(): void
 }
 
-/** What the task needs, derived from Jev signals and the local context. */
+/** What the task needs, derived from local or Jev signals and host context. */
 export interface TaskRequirements {
   readonly tier: CapabilityTier
   readonly needsTools: boolean
@@ -210,6 +210,27 @@ export interface TaskRequirements {
    * overrides the quality floor or quota gates in either case.
    */
   readonly prefersSpeed: boolean
+  /** Optional coding intensity signal (0..1) for task-to-model fit scoring. */
+  readonly coding?: number
+  /** Where the classification came from ("local" by default). */
+  readonly classificationSource?: "local" | "external"
+  /** Short local diagnostic tags explaining how requirements were inferred. */
+  readonly signals?: readonly string[]
+}
+
+/** Component-level breakdown of a candidate's final routing score. */
+export interface CandidateScoreBreakdown {
+  readonly qualitySurplus: number
+  readonly capabilityFit: number
+  readonly quotaPressure: number
+  readonly expiringBonus: number
+  readonly burnCost: number
+  readonly unknownQuota: number
+  readonly poolPreservation: number
+  readonly marginCrossing: number
+  readonly speedFit: number
+  readonly switchPenalty: number
+  readonly total: number
 }
 
 /** Why one candidate was kept or dropped. */
@@ -219,12 +240,16 @@ export interface CandidateReport {
   readonly poolID: QuotaPoolID
   readonly eligible: boolean
   readonly reason: string
-  readonly quotaStatus: PoolPressure["status"]
+  readonly quotaStatus: PoolPressure["status"] | "reserved" | "unavailable" | "unrestricted"
   readonly headroomRatio: number | null
   readonly estimatedCostUsd: number
   readonly estimatedPressure: number | null
   readonly qualityTier: CapabilityTier
   readonly score: number
+  readonly effort?: TaskRequirements["maxEffort"]
+  readonly variant?: string
+  readonly sticky?: boolean
+  readonly scoreBreakdown?: CandidateScoreBreakdown
 }
 
 /** Result of one routing decision, including the rejected alternatives. */
@@ -233,6 +258,8 @@ export interface RoutingDecision {
   readonly variant?: string
   readonly reason: string
   readonly considered: readonly CandidateReport[]
+  readonly relaxedFrom?: CapabilityTier
+  readonly incumbent?: { readonly providerID: string; readonly id: string; readonly variant?: string }
 }
 
 /** Tiers ordered from cheapest to strongest. */

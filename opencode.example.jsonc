@@ -7,13 +7,26 @@
         "routing": {
           "models": {
             "enabled": true,
+            // Discover all eligible subscription models from the live catalog, or list explicit refs/wildcards below.
+            "discover": false,
             "candidates": [
-              // Replace these placeholders with model IDs from your OpenCode picker.
+              // Replace these placeholders with model IDs from your OpenCode picker, or use "openai/*" / "*".
               "openai/your-chatgpt-model",
               "antigravity-acp/your-agy-model",
               "github-copilot/your-copilot-model"
             ],
+            "classifier": "local",
             "safetyMargin": 0.10,
+            "stickiness": {
+              "enabled": true,
+              "switchThreshold": 0.15,
+              "cacheFriction": 0.20,
+              "acpSwitchPenalty": 0.15
+            },
+            // Optional capability overrides keyed by provider/model, model ID, or glob:
+            // "profiles": {
+            //   "openai/gpt-5*": { "tier": "advanced", "coding": 0.95, "reasoning": 0.92 }
+            // },
             "quota": {
               "enabled": true,
               "maxAgeSeconds": 900,

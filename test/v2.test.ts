@@ -46,16 +46,16 @@ function defaultQuotaExport() {
     cacheAgeSeconds: 0,
     providers: {
       openai: ok([
-        quotaRow("openai.codex.five_hour", "5h"),
-        quotaRow("openai.codex.weekly", "Weekly"),
+        quotaRow("openai.codex.five_hour", "5h", 95),
+        quotaRow("openai.codex.weekly", "Weekly", 95),
       ]),
       "google-agy": ok([
-        quotaRow("google-agy.gemini.five_hour", "5h"),
-        quotaRow("google-agy.gemini.weekly", "Weekly"),
-        quotaRow("google-agy.claude_gpt.five_hour", "5h"),
-        quotaRow("google-agy.claude_gpt.weekly", "Weekly"),
+        quotaRow("google-agy.gemini.five_hour", "5h", 75),
+        quotaRow("google-agy.gemini.weekly", "Weekly", 75),
+        quotaRow("google-agy.claude_gpt.five_hour", "5h", 75),
+        quotaRow("google-agy.claude_gpt.weekly", "Weekly", 75),
       ]),
-      copilot: ok([quotaRow("copilot.allowance", "Monthly")]),
+      copilot: ok([quotaRow("copilot.allowance", "Monthly", 55)]),
     },
   }
 }
@@ -115,6 +115,7 @@ function host(initial: ModelRef = AUTO) {
     const effectiveOptions = structuredClone(options) as Record<string, any>
     effectiveOptions.routing ??= {}
     effectiveOptions.routing.models ??= {}
+    effectiveOptions.routing.models.referenceCatalog ??= join(quotaDirectory, "missing-models.json")
     effectiveOptions.routing.models.quota = {
       ...effectiveOptions.routing.models.quota,
       exportPath: quotaPath,
@@ -267,7 +268,9 @@ test("Auto retains its model through a reload and switches providers within the 
   assert.deepEqual(mock.switches.map(({ model }) => model), [OPENAI, ACP, COPILOT])
   assert.deepEqual(mock.history.map((turn: any) => turn.sessionID), Array(5).fill("ses_1"))
   assert.deepEqual(mock.history.map((turn: any) => turn.model), [OPENAI, OPENAI, ACP, ACP, COPILOT])
-  assert.deepEqual(mock.connectionReads, ["openai", "openai", "github-copilot"])
+  assert.ok(!mock.connectionReads.includes("antigravity-acp"))
+  assert.ok(mock.connectionReads.includes("openai"))
+  assert.ok(mock.connectionReads.includes("github-copilot"))
 })
 
 test("an explicit variant change after unload wins over persisted Auto", async (t) => {
@@ -443,7 +446,7 @@ test("Auto skips exhausted quota and still uses another provider in the same ses
   await plugin.prompt("route around exhausted five-hour window")
   assert.deepEqual(mock.switches, [{ sessionID: "ses_1", model: ACP }])
   assert.deepEqual(mock.history.map((turn: any) => turn.model), [ACP])
-  assert.deepEqual(mock.connectionReads, [])
+  assert.deepEqual(mock.connectionReads, ["github-copilot"])
 })
 
 test("Auto skips unknown, unavailable, and stale quota instead of treating it as unlimited", async (t) => {

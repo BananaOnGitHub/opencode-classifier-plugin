@@ -14,7 +14,7 @@ import { narrowRequestCapabilities, pinnedCapabilityKeys } from "./v2-capabiliti
 export async function setupV2(ctx: Plugin.Context): Promise<(() => void) | undefined> {
   const options = resolveOptions(ctx.options, "v2")
   const trace = createTracer(options)
-  const cleanupAuto = await setupAutoRouting(ctx, options.routing.models, trace)
+  const cleanupAuto = await setupAutoRouting(ctx, options.routing.models, trace, options)
   try {
     const cleanupExtras = await setupOptionalFeatures(ctx, options, trace)
     return () => {

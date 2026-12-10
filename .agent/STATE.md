@@ -1,7 +1,23 @@
 # .agent/STATE.md
 
 Last updated: 2026-12-10
-Current phase: Phase 2 complete. Await explicit approval for Phase 3.
+Current phase: Phase 3 complete. Await explicit approval for Phase 4.
+
+## Phase 3 — Delivered
+
+- **Local deterministic task classification (`src/routing/local-classifier.ts`, `src/classifier.ts`)**: Default `routing.models.classifier: "local"` evaluates task complexity (`fast`/`normal`/`deep`), `coding`, `research`, `deepReasoning`, `highRisk`, `needsTools`, `needsVision` (without false positives on words like `"docker image"`), and `estimatedInputTokens`/`estimatedOutputTokens`/`estimatedTurns` from prompt text, attachments, and optional `ctx.session.context` / `session.tokens` without making any inference or external HTTP requests. External Jev classification stays strictly opt-in (`classifier: "external"` AND `decision.enabled: true`) with local fallback.
+- **Live catalog discovery & configurable profiles (`src/v2-auto.ts`, `src/routing/profile-source.ts`, `src/routing/derive.ts`)**: Supports `routing.models.discover: true` and wildcard candidates (`"*"`, `"provider/*"`) in addition to explicit `provider/model[#variant]` refs; discovers live `id`, `limit.context`, `capabilities`, `variants`, `cost`, and `time.released` (with `time.released = 0` on ACP treated as unknown rather than stale). `routing.models.profiles` merges user-configured overrides by exact ref, model ID, canonical ID, or glob pattern onto curated or `models.dev`-derived profiles, while `derive.ts` normalizes dot/hyphen spellings, effort suffixes, and token-bounded speed hints (`FAST_NAME`/`SLOW_NAME` no longer match `"gemini"` as `"mini"`), and `SpeedTracker` (`src/v2-speed.ts`) overlays measured `session.step.started`/`ended` throughput.
+- **Quota hard gates, multi-window pace, & expiring capacity (`src/quota/opencode-export.ts`, `src/routing/pace.ts`, `src/routing/select.ts`)**: `createExportQuotaLedger` bridges `quotaForModel` to `QuotaLedger` using family-scoped pools (`google-agy:gemini`, `google-agy:claude_gpt`, `openai`, `copilot`). Phase 2's fail-closed rules (`exhausted`, `reserved`, `stale`, `unknown`, `unavailable`) act as hard constraints before scoring. `paceHeadroomOf` and `expiringShareOf` evaluate all simultaneous windows (`min` across windows so a tight longer/shorter window blocks expiring-capacity bonuses), preferring capacity that would otherwise expire unused while honoring provider-specific reserves.
+- **Session stickiness, cache-loss & ACP friction (`src/routing/select.ts`, `src/v2-auto.ts`)**: Tracks Auto's incumbent model across turns (`lastRouted.model`) and applies `routing.models.stickiness` (`switchThreshold` + context-scaled `cacheFriction` + `acpSwitchPenalty` for crossing into/out of `antigravity-acp`). Same-model effort escalation updates only the `#variant` without paying cross-provider switch friction.
+- **Structured locally inspectable explanations (`src/routing/select.ts`, `src/v2-auto.ts`)**: `buildRoutingExplanation` emits candidate scores, `scoreBreakdown`, exclusions, selected effort/variant, classification signals, quota status/pressure, and stickiness/switch friction; persisted per-session under `routing.auto.v1/${sessionID}` (`lastDecision`) and traced locally (`v2 Auto decision`). Manual model selection, `/auto-off`, restart persistence, and `session.deleted` cleanup remain unchanged.
+
+### Phase 3 validation
+
+- `npm run check`: TypeScript passes; **217 tests passed, 0 failed**.
+- `npm run pack:check`: passes, including `src/routing/local-classifier.ts`.
+- `git diff --check`: passes.
+- Focused synthetic tests in `test/phase3.test.ts` and `test/v2.test.ts` cover local classification (simple edits, Q&A, standard coding, deep debugging, research, vision, high-risk, long context), wildcard & live catalog/variant discovery, configurable profile overrides, ACP `time.released = 0`, multi-window pace & expiring capacity preference, session stickiness + cache-loss + ACP friction, variant escalation without provider switching, external classifier opt-out, and structured explanations.
+- No live inference, paid fallback/retry orchestration, spending controls, or global OpenCode configuration edits were made.
 
 ## Phase 2 — Delivered
 
@@ -125,3 +141,4 @@ Current phase: Phase 2 complete. Await explicit approval for Phase 3.
 ## Validation Results & Known Environment Constraints
 - **Phase 0**: No code changes made; no tests executed.
 - **Phase 0 environment note**: The Antigravity CLI sandbox could not spawn a shell. Phase 1 validated with the OpenCode shell.
+- **Environment update (before Phase 3)**: Antigravity CLI was upgraded from the community Snap package (1.5.24) to Google's official standalone distribution (1.5.28); shell execution is now functional directly in this environment.
