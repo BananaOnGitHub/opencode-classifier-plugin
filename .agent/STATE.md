@@ -1,7 +1,21 @@
 # .agent/STATE.md
 
 Last updated: 2026-12-10
-Current phase: Phase 3 complete. Await explicit approval for Phase 4.
+Current phase: Phase 4 complete. Await explicit approval for Phase 5.
+
+## Phase 4 — Delivered
+
+- **Tiered fallback & free-model discovery (`src/routing/fallback.ts`, `src/v2-auto.ts`)**: Strict priority order: eligible subscription models first, then genuinely free models (`routing.models.fallback.free.enabled`, default `false`), then strictly opt-in OpenRouter paid fallback (`routing.models.fallback.openrouter.enabled`, default `false`). `classifyFreeModel` never treats empty `cost: []` or unverified zero prices on arbitrary providers as free; it accepts active `experimental.promotion.factor === 0`, OpenRouter `:free` tiers, native `opencode`/`opencode-zen` models with explicit `0/0` cost or `-free` suffix, or explicit `fallback.free.models`. Supports `openrouter/auto` when `allowAutoRouter: true` while still blocking recursive `jev-model-router/auto`. All fallback selections still pass capability, context, vision, variant, and quality-floor checks.
+- **Failure classification, scoped cooldowns, & safe retry failover (`src/routing/health.ts`, `src/v2-failover.ts`, `src/v2-auto.ts`)**: Verified against `@opencode/plugin` 2.5.1 and `@opencode/schema` (`SessionError.Error` with `retryAfterMs`, `response.body`, `status`; `SessionMessageAssistantTool` with `executed` / `state.status`; provider-scoped `antigravity-acp` retry hooks). `classifyProviderError` distinguishes `aborted`, `quota_exhausted` (`pool` cooldown), `rate_limit` (`model` for 429 vs `provider` for 529/overloaded), `auth` (`provider` cooldown), `network` (`provider` cooldown), and `invalid_request` (`model` cooldown, non-retryable on generic 400). Respects provider `retryAfterMs` and parsed `resets at` / `retry after` strings. `createFailoverHook` bounds retries via `maxRetries`, tracks per-turn visited models, refuses blind replay (`hasCurrentTurnSideEffects`) when the current turn already ran tools or produced >= 200 chars of partial output, preserves manual selections, and updates persisted Auto ownership across switches.
+- **Conservative spending controls (`src/routing/spending.ts`, `src/v2-auto.ts`)**: Disabled by default (`routing.models.spending.enabled: false`). Paid OpenRouter fallback fails closed unless `spending.enabled: true` and `maxSpendUsd > 0`. Distinguishes `maxSpendUsd` (local cumulative cap), `localSpentUsd`, `activeReservedUsd` (serialized concurrent session reservations in `ctx.storage` under `routing.spending.v1`), `parseOpenRouterAllowance` (`providers.openrouter` in `quota-export.json` v3), and `estimateFallbackRequestCostUsd` (using `conservativeUnpricedUsd` when pricing is incomplete, such as `openrouter/auto`). Fails closed on stale, errored, unavailable, or missing external allowance (`requireExportAllowance: true`), settles actual `session.step.ended` cost, and releases reservations on idle/failure/deletion. Documentation clearly separates local estimated limits from provider-enforced hard caps.
+
+### Phase 4 validation
+
+- `npm run check`: TypeScript passes; **224 tests passed, 0 failed** (including `test/phase4.test.ts` and `test/failover.test.ts`).
+- `npm_config_cache=/tmp/npm-cache npm run pack:check`: passes (includes `src/routing/fallback.ts` and `src/routing/spending.ts`).
+- `git diff --check`: passes.
+- Focused automated tests cover subscription exhaustion, tiered fallback priority, free-model verification, OpenRouter & `openrouter/auto` opt-in, scoped model/provider/pool cooldowns, `retryAfterMs` & ISO reset parsing, bounded retries, visited-model exclusion, side-effect replay guard, manual model preservation, stale OpenRouter budget rejection, and concurrent session budget reservations.
+- No live inference requests, API charges, or global OpenCode configuration changes were made.
 
 ## Phase 3 — Delivered
 

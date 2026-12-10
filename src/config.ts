@@ -131,6 +131,12 @@ export function resolveOptions(raw: unknown, runtime: "v1" | "v2" = "v1"): Resol
   const modelsThresholds = record(models.thresholds)
   const modelsStickiness = record(models.stickiness)
   const modelsScoring = record(models.scoring)
+  const modelsFallback = record(models.fallback)
+  const fallbackFree = record(modelsFallback.free)
+  const fallbackOpenRouter = record(modelsFallback.openrouter)
+  const modelsFailover = record(models.failover)
+  const modelsSpending = record(models.spending)
+  const quotaMaxAgeSeconds = integer(modelsQuota.maxAgeSeconds, 900, 30, 86_400)
   const agents = record(routing.agents)
   const autoMode = record(source.autoMode)
   const autoModeCommandRules = record(autoMode.commandRules)
@@ -180,6 +186,34 @@ export function resolveOptions(raw: unknown, runtime: "v1" | "v2" = "v1"): Resol
           burnCost: num(modelsScoring.burnCost, 0.35, 0, 5),
           speedFit: num(modelsScoring.speedFit, 0.25, 0, 5),
         },
+        fallback: {
+          free: {
+            enabled: bool(fallbackFree.enabled, false),
+            providers: stringList(fallbackFree.providers),
+            models: stringList(fallbackFree.models),
+          },
+          openrouter: {
+            enabled: bool(fallbackOpenRouter.enabled, false),
+            models: stringList(fallbackOpenRouter.models),
+            allowAutoRouter: bool(fallbackOpenRouter.allowAutoRouter, true),
+          },
+        },
+        failover: {
+          enabled: bool(modelsFailover.enabled, true),
+          maxRetries: integer(modelsFailover.maxRetries, 2, 0, 5),
+          modelCooldownSeconds: integer(modelsFailover.modelCooldownSeconds, 120, 5, 86_400),
+          providerCooldownSeconds: integer(modelsFailover.providerCooldownSeconds, 120, 5, 86_400),
+          quotaCooldownSeconds: integer(modelsFailover.quotaCooldownSeconds, 1_800, 30, 86_400),
+          authCooldownSeconds: integer(modelsFailover.authCooldownSeconds, 1_800, 30, 86_400),
+        },
+        spending: {
+          enabled: bool(modelsSpending.enabled, false),
+          maxSpendUsd: num(modelsSpending.maxSpendUsd, 0, 0, 100_000),
+          maxRequestUsd: num(modelsSpending.maxRequestUsd, 1, 0, 10_000),
+          conservativeUnpricedUsd: num(modelsSpending.conservativeUnpricedUsd, 0.5, 0, 1_000),
+          requireExportAllowance: bool(modelsSpending.requireExportAllowance, true),
+          staleAfterSeconds: integer(modelsSpending.staleAfterSeconds, quotaMaxAgeSeconds, 30, 86_400),
+        },
         safetyMargin: num(models.safetyMargin, 0.1, 0, 0.9),
         exclude: stringList(models.exclude),
         providerPools: stringMap(models.providerPools),
@@ -188,7 +222,7 @@ export function resolveOptions(raw: unknown, runtime: "v1" | "v2" = "v1"): Resol
         quota: {
           enabled: bool(modelsQuota.enabled, true),
           exportPath: expandHome(str(modelsQuota.exportPath, "")),
-          maxAgeSeconds: integer(modelsQuota.maxAgeSeconds, 900, 30, 86_400),
+          maxAgeSeconds: quotaMaxAgeSeconds,
           providers: stringMap(modelsQuota.providers),
           reserves: numberMap(modelsQuota.reserves, 0, 0.9),
           binary: str(modelsQuota.binary, DEFAULT_QUOTA_BINARY),

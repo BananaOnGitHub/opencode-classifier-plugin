@@ -9,24 +9,28 @@ import {
   sameModelRef,
 } from "./config.ts"
 import { JevClient } from "./jev.ts"
-import { createExportQuotaLedger, readQuotaExport } from "./quota/opencode-export.ts"
+import { createExportQuotaLedger, quotaForModel, readQuotaExport } from "./quota/opencode-export.ts"
 import type { ModelQuotaSnapshot, QuotaExportOptions } from "./quota/opencode-export.ts"
-import { TIER_ORDER, type CapabilityTier, type CatalogModel, type RoutableModel, type RoutingDecision, type TaskRequirements } from "./routing/contracts.ts"
+import { TIER_ORDER, type CapabilityTier, type CatalogModel, type QuotaLedger, type RoutableModel, type RoutingDecision, type TaskRequirements } from "./routing/contracts.ts"
 import { compileExclusions } from "./routing/exclude.ts"
+import { discoverFallbackCandidates, type FallbackCandidate } from "./routing/fallback.ts"
+import { createProviderHealth, type ProviderHealth } from "./routing/health.ts"
 import { classifyTaskLocally, type LocalPromptAttachment } from "./routing/local-classifier.ts"
 import { profileResolver } from "./routing/profile-source.ts"
 import { createReferenceLoader } from "./routing/reference.ts"
 import { buildRoutingExplanation, selectModel, type RoutingExplanation, type SelectOptionOverrides } from "./routing/select.ts"
+import { createSpendingController, estimateFallbackRequestCostUsd, type SpendingController } from "./routing/spending.ts"
 import { createSpeedTracker } from "./routing/speed.ts"
 import type { Trace } from "./trace.ts"
 import type { ModelRef, ResolvedOptions } from "./types.ts"
+import { createFailoverHook, hasCurrentTurnSideEffects, type RetryEvent } from "./v2-failover.ts"
 import { createStepSpeedObserver, SPEED_STORAGE_KEY } from "./v2-speed.ts"
 
 const AUTO_MODEL = { providerID: VIRTUAL_PROVIDER_ID, id: VIRTUAL_MODEL_ID }
 const ACP_PROVIDER_ID = "antigravity-acp"
 const ACP_PACKAGE = "aisdk:antigravity-acp"
 const DEFAULT_SUPPORTED_PROVIDERS = new Set(["openai", ACP_PROVIDER_ID, "github-copilot"])
-const DISALLOWED_PROVIDERS = new Set(["openrouter", VIRTUAL_PROVIDER_ID])
+const DISALLOWED_SUBSCRIPTION_PROVIDERS = new Set(["openrouter", VIRTUAL_PROVIDER_ID])
 const DEFAULT_CONTEXT_LIMIT = 128_000
 const DEFAULT_OUTPUT_LIMIT = 16_384
 const EPOCH_MS_THRESHOLD = 1e12
@@ -55,13 +59,42 @@ interface PersistedRouteState {
   readonly lastDecision?: RoutingExplanation
 }
 
+interface TurnFailoverState {
+  readonly visited: Set<string>
+  attempts: number
+  lastRequirements?: TaskRequirements
+}
+
+interface ActiveReservation {
+  readonly reservationID: string
+  accumulatedCostUsd: number
+  hasActualCost: boolean
+}
+
+const EMPTY_LEDGER: QuotaLedger = {
+  pools: () => [],
+  pool: () => undefined,
+  pressure: (poolID) => ({
+    poolID,
+    known: false,
+    worstUsedPercent: null,
+    headroomRatio: null,
+    status: "unknown",
+    nextResetAt: null,
+  }),
+  subscriptions: () => [],
+  refresh: async () => {},
+  dispose: () => {},
+}
+
 export async function setupAutoRouting(
   ctx: Plugin.Context,
   options: ModelOptions,
   trace: Trace,
   fullOptions: ResolvedOptions = resolveOptions(ctx.options, "v2"),
 ): Promise<(() => void) | undefined> {
-  if (!options.enabled || (options.candidates.length === 0 && !options.discover)) return
+  const hasFallback = options.fallback.free.enabled || options.fallback.openrouter.enabled
+  if (!options.enabled || (options.candidates.length === 0 && !options.discover && !hasFallback)) return
   const supportedProviders = resolveSupportedProviders(options)
   const parsedCandidates = options.candidates.map((value) => parseCandidateEntry(value, supportedProviders))
   const isExcluded = compileExclusions(options.exclude)
@@ -70,6 +103,15 @@ export async function setupAutoRouting(
   const observeSpeed = createStepSpeedObserver(speed, () => {
     void ctx.storage.set(SPEED_STORAGE_KEY, speed.state()).catch(() => undefined)
   })
+  const health = createProviderHealth(Date.now, options.failover.providerCooldownSeconds * 1_000, {
+    modelCooldownMs: options.failover.modelCooldownSeconds * 1_000,
+    providerCooldownMs: options.failover.providerCooldownSeconds * 1_000,
+    quotaCooldownMs: options.failover.quotaCooldownSeconds * 1_000,
+    authCooldownMs: options.failover.authCooldownSeconds * 1_000,
+  })
+  const spending = createSpendingController(ctx.storage, options.spending)
+  const turnFailover = new Map<string, TurnFailoverState>()
+  const activeReservations = new Map<string, ActiveReservation>()
   const controller = new AbortController()
 
   await registerAutoModel(ctx)
@@ -82,6 +124,7 @@ export async function setupAutoRouting(
         if (model && sameModelRef(normalizeRef(model), AUTO_MODEL)) {
           throw new Error("Select a real model in the model picker to leave Auto.")
         }
+        turnFailover.delete(sessionID)
         await ctx.storage.remove(stateKey(sessionID))
       }),
     })
@@ -104,22 +147,33 @@ export async function setupAutoRouting(
       })
       if (!lastRouted) return
       if (!sameModelRef(selected, lastRouted.model)) {
+        turnFailover.delete(sessionID)
         await ctx.storage.remove(key)
         return
       }
     }
 
-    const incumbent = explicitlyAuto ? undefined : selected
+    // Release any lingering reservation on a fresh prompt for this session.
+    const previousReservation = activeReservations.get(sessionID)
+    if (previousReservation) {
+      activeReservations.delete(sessionID)
+      await spending.release(previousReservation.reservationID)
+    }
+
     const requirements = await classifyPrompt(ctx, sessionID, session, promptEvent, options, fullOptions, trace)
+    turnFailover.set(sessionID, { visited: new Set(), attempts: 0, lastRequirements: requirements })
+
+    const incumbent = explicitlyAuto ? undefined : selected
     const selection = await selectTarget({
       ctx,
       options,
-      fullOptions,
       parsedCandidates,
       supportedProviders,
       isExcluded,
       loadReference,
       speed,
+      health,
+      spending,
       requirements,
       ...(incumbent ? { incumbent } : {}),
       trace,
@@ -127,15 +181,21 @@ export async function setupAutoRouting(
     })
 
     const latest = await ctx.session.get({ sessionID })
-    if (controller.signal.aborted || !latest.model || !sameModelRef(selected, normalizeRef(latest.model))) return
+    if (controller.signal.aborted || !latest.model || !sameModelRef(selected, normalizeRef(latest.model))) {
+      if (selection?.reservationID) await spending.release(selection.reservationID)
+      return
+    }
     if (!selection?.target) {
       throw new Error("Auto has no eligible model. Check provider sign-ins and the OpenCode Quota export (v3, enabled, and fresh), or select a model manually.")
     }
 
-    const { target, explanation } = selection
+    const { target, explanation, reservationID } = selection
     trace("v2 Auto decision", explanation as unknown as Record<string, unknown>)
 
     if (sameModelRef(target, selected)) {
+      if (reservationID) {
+        activeReservations.set(sessionID, { reservationID, accumulatedCostUsd: 0, hasActualCost: false })
+      }
       if (lastRouted) {
         await ctx.storage.set(key, {
           model: lastRouted.model,
@@ -146,9 +206,20 @@ export async function setupAutoRouting(
       return
     }
 
-    await ctx.session.switchModel({ sessionID, model: target })
+    try {
+      await ctx.session.switchModel({ sessionID, model: target })
+    } catch (error) {
+      if (reservationID) await spending.release(reservationID)
+      throw error
+    }
     const applied = await ctx.session.get({ sessionID })
-    if (!applied.model || !sameModelRef(normalizeRef(applied.model), target)) return
+    if (!applied.model || !sameModelRef(normalizeRef(applied.model), target)) {
+      if (reservationID) await spending.release(reservationID)
+      return
+    }
+    if (reservationID) {
+      activeReservations.set(sessionID, { reservationID, accumulatedCostUsd: 0, hasActualCost: false })
+    }
     await ctx.storage.set(key, {
       model: { ...target },
       selectedAt: applied.time.updated,
@@ -157,20 +228,176 @@ export async function setupAutoRouting(
     trace("v2 Auto switched", { sessionID, model: formatModelRef(target), summary: explanation.summary })
   }))
 
+  if (options.failover.enabled) {
+    const quotaOpts = quotaOptionsOf(options)
+    const failoverHook = createFailoverHook({
+      health,
+      maxRetries: options.failover.maxRetries,
+      isRoutedModel: async (sessionID, model) => {
+        const route = readRoute(await ctx.storage.get(stateKey(sessionID)).catch(() => undefined))
+        if (!route) return false
+        return route.model.providerID === model.providerID && route.model.id === model.id
+      },
+      poolIDFor: (model) => {
+        const dummySnapshot = quotaForModel(undefined, model, quotaOpts)
+        if (dummySnapshot.exportProviderID === "google-agy") {
+          const lower = model.id.toLowerCase()
+          if (lower.includes("gemini")) return "google-agy:gemini"
+          if (/claude|\bgpt\b/.test(lower)) return "google-agy:claude_gpt"
+          return `google-agy:${lower}`
+        }
+        return dummySnapshot.exportProviderID
+      },
+      canReplayTurn: async (sessionID) => {
+        if (typeof ctx.session.context !== "function") return { safe: true }
+        try {
+          const messages = await ctx.session.context({ sessionID })
+          return hasCurrentTurnSideEffects(messages)
+        } catch {
+          return { safe: true }
+        }
+      },
+      beginFailoverAttempt: (sessionID, failed) => {
+        const state = turnFailover.get(sessionID) ?? { visited: new Set(), attempts: 0 }
+        turnFailover.set(sessionID, state)
+        state.visited.add(`${failed.providerID}/${failed.id}`)
+        if (state.attempts >= options.failover.maxRetries) {
+          return { allowed: false, attempt: state.attempts, reason: `maxRetries (${options.failover.maxRetries}) reached` }
+        }
+        state.attempts += 1
+        return { allowed: true, attempt: state.attempts }
+      },
+      reroute: async (sessionID) => {
+        const state = turnFailover.get(sessionID)
+        const route = readRoute(await ctx.storage.get(stateKey(sessionID)).catch(() => undefined))
+        const requirements =
+          state?.lastRequirements ??
+          requirementsFromRoute(
+            { complexity: "normal", complexityProbability: 0.78, deepReasoning: 0.15, highRisk: 0.05, research: 0.1 },
+            fullOptions,
+            { estimatedInputTokens: 512, estimatedOutputTokens: 2_000, estimatedTurns: 3, needsTools: true, needsVision: false },
+          )
+        const selection = await selectTarget({
+          ctx,
+          options,
+          parsedCandidates,
+          supportedProviders,
+          isExcluded,
+          loadReference,
+          speed,
+          health,
+          spending,
+          requirements,
+          ...(state?.visited ? { visitedModels: state.visited } : {}),
+          trace,
+          sessionID,
+        })
+        if (!selection) {
+          return { kind: "unroutable", directive: "No alternative healthy model available.", details: {} }
+        }
+        return {
+          kind: "routed",
+          target: selection.target,
+          decision: {
+            reason: selection.explanation.reason,
+            considered: selection.explanation.candidates,
+          },
+          directive: selection.explanation.summary,
+          relaxedNote: selection.explanation.relaxedFrom
+            ? `Quality floor relaxed from ${selection.explanation.relaxedFrom}`
+            : undefined,
+          ...(selection.reservationID ? { reservationID: selection.reservationID } : {}),
+        } as unknown as Parameters<Parameters<typeof createFailoverHook>[0]["switchTo"]>[1]
+      },
+      switchTo: async (sessionID, outcome) => {
+        const reservationID = (outcome as { reservationID?: string }).reservationID
+        const prev = activeReservations.get(sessionID)
+        if (prev) {
+          activeReservations.delete(sessionID)
+          await spending.release(prev.reservationID)
+        }
+        try {
+          await ctx.session.switchModel({ sessionID, model: outcome.target })
+        } catch {
+          if (reservationID) await spending.release(reservationID)
+          return false
+        }
+        const applied = await ctx.session.get({ sessionID })
+        if (!applied.model || !sameModelRef(normalizeRef(applied.model), outcome.target)) {
+          if (reservationID) await spending.release(reservationID)
+          return false
+        }
+        if (reservationID) {
+          activeReservations.set(sessionID, { reservationID, accumulatedCostUsd: 0, hasActualCost: false })
+        }
+        const route = readRoute(await ctx.storage.get(stateKey(sessionID)).catch(() => undefined))
+        await ctx.storage.set(stateKey(sessionID), {
+          model: { ...outcome.target },
+          selectedAt: applied.time.updated,
+          ...(route?.lastDecision ? { lastDecision: route.lastDecision } : {}),
+        } as unknown as Parameters<typeof ctx.storage.set>[1])
+        return true
+      },
+      trace,
+    })
+
+    await ctx.session.hook("retry", (event) => inSession(event.sessionID, async () => {
+      if (controller.signal.aborted) return
+      await failoverHook(event as unknown as RetryEvent)
+    }))
+  }
+
   void (async () => {
     try {
       for await (const event of ctx.event.subscribe({
-        types: ["session.model.selected", "session.deleted", "session.step.started", "session.step.ended"],
+        types: ["session.model.selected", "session.deleted", "session.step.started", "session.step.ended", "session.idle"],
         signal: controller.signal,
       })) {
         if (controller.signal.aborted) break
-        if (event.type === "session.step.started" || event.type === "session.step.ended") {
+        if (event.type === "session.step.started") {
           observeSpeed(event)
+          continue
+        }
+        if (event.type === "session.step.ended") {
+          observeSpeed(event)
+          const stepSessionID = event.data.sessionID
+          const active = activeReservations.get(stepSessionID)
+          if (active) {
+            if (typeof event.data.cost === "number" && Number.isFinite(event.data.cost) && event.data.cost >= 0) {
+              active.accumulatedCostUsd += event.data.cost
+              active.hasActualCost = true
+            }
+            if (event.data.finish !== "tool-calls" && event.data.finish !== "error") {
+              activeReservations.delete(stepSessionID)
+              await spending.settle(active.reservationID, active.hasActualCost ? active.accumulatedCostUsd : undefined)
+            }
+          }
+          continue
+        }
+        if (event.type === "session.idle") {
+          const idleSessionID = event.data.sessionID
+          const active = activeReservations.get(idleSessionID)
+          if (active) {
+            activeReservations.delete(idleSessionID)
+            if (active.hasActualCost) {
+              await spending.settle(active.reservationID, active.accumulatedCostUsd)
+            } else {
+              await spending.release(active.reservationID)
+            }
+          }
           continue
         }
         const sessionID = event.data.sessionID
         try {
           await inSession(sessionID, async () => {
+            if (event.type === "session.deleted") {
+              turnFailover.delete(sessionID)
+              const active = activeReservations.get(sessionID)
+              if (active) {
+                activeReservations.delete(sessionID)
+                await spending.release(active.reservationID)
+              }
+            }
             const key = stateKey(sessionID)
             const route = readRoute(await ctx.storage.get(key))
             if (!route) return
@@ -179,6 +406,7 @@ export async function setupAutoRouting(
               event.data.previous && sameModelRef(normalizeRef(event.data.previous), route.model) &&
               !sameModelRef(normalizeRef(event.data.model), route.model)
             )) {
+              turnFailover.delete(sessionID)
               await ctx.storage.remove(key)
             }
           })
@@ -194,7 +422,7 @@ export async function setupAutoRouting(
   return () => controller.abort()
 }
 
-/** Serialize prompt admission, opt-out, and cleanup for the same session. */
+/** Serialize prompt admission, opt-out, retry, and cleanup for the same session. */
 async function inSession(sessionID: string, run: () => Promise<void>): Promise<void> {
   const work = (pendingSessionOperations.get(sessionID) ?? Promise.resolve()).then(run)
   const settled = work.catch(() => undefined)
@@ -211,14 +439,14 @@ function resolveSupportedProviders(options: ModelOptions): ReadonlySet<string> {
   for (const [runtime, target] of Object.entries({ ...options.providerPools, ...options.quota.providers })) {
     const normalizedRuntime = runtime.trim()
     const normalizedTarget = target.trim().toLowerCase()
-    if (normalizedRuntime && !DISALLOWED_PROVIDERS.has(normalizedRuntime) && !DISALLOWED_PROVIDERS.has(normalizedTarget)) {
+    if (normalizedRuntime && !DISALLOWED_SUBSCRIPTION_PROVIDERS.has(normalizedRuntime) && !DISALLOWED_SUBSCRIPTION_PROVIDERS.has(normalizedTarget)) {
       providers.add(normalizedRuntime)
     }
   }
   for (const [alias, target] of Object.entries(options.providerAliases)) {
     const normalizedAlias = alias.trim()
     const normalizedTarget = target.trim()
-    if (normalizedAlias && !DISALLOWED_PROVIDERS.has(normalizedAlias) && providers.has(normalizedTarget)) {
+    if (normalizedAlias && !DISALLOWED_SUBSCRIPTION_PROVIDERS.has(normalizedAlias) && providers.has(normalizedTarget)) {
       providers.add(normalizedAlias)
     }
   }
@@ -230,13 +458,13 @@ function parseCandidateEntry(value: string, supportedProviders: ReadonlySet<stri
   if (trimmed === "*") return { kind: "wildcard" }
   if (trimmed.endsWith("/*")) {
     const providerID = trimmed.slice(0, -2).trim()
-    if (!providerID || DISALLOWED_PROVIDERS.has(providerID) || !supportedProviders.has(providerID)) {
+    if (!providerID || DISALLOWED_SUBSCRIPTION_PROVIDERS.has(providerID) || !supportedProviders.has(providerID)) {
       throw new Error(`Auto routing does not support ${providerID || trimmed}. Configure an OpenAI, Antigravity ACP, or GitHub Copilot model.`)
     }
     return { kind: "wildcard", providerID }
   }
   const ref = normalizeRef(parseModelRef(trimmed))
-  if (DISALLOWED_PROVIDERS.has(ref.providerID) || !supportedProviders.has(ref.providerID)) {
+  if (DISALLOWED_SUBSCRIPTION_PROVIDERS.has(ref.providerID) || !supportedProviders.has(ref.providerID)) {
     throw new Error(`Auto routing does not support ${ref.providerID}. Configure an OpenAI, Antigravity ACP, or GitHub Copilot model.`)
   }
   return { kind: "ref", ref }
@@ -338,35 +566,33 @@ function quotaOptionsOf(options: ModelOptions): QuotaExportOptions {
 interface SelectTargetInput {
   readonly ctx: Plugin.Context
   readonly options: ModelOptions
-  readonly fullOptions: ResolvedOptions
   readonly parsedCandidates: readonly ParsedCandidate[]
   readonly supportedProviders: ReadonlySet<string>
   readonly isExcluded: ReturnType<typeof compileExclusions>
   readonly loadReference: ReturnType<typeof createReferenceLoader>
   readonly speed: ReturnType<typeof createSpeedTracker>
+  readonly health: ProviderHealth
+  readonly spending: SpendingController
   readonly requirements: TaskRequirements
   readonly incumbent?: ModelRef
+  readonly visitedModels?: ReadonlySet<string>
   readonly trace: Trace
   readonly sessionID: string
 }
 
+type CatalogEntry = {
+  readonly key: string
+  readonly ref: string
+  readonly candidateRef: ModelRef
+  readonly catalog: CatalogModel
+  readonly wireModelID?: string
+  readonly pinnedVariant?: string
+}
+
 async function selectTarget(
   input: SelectTargetInput,
-): Promise<{ readonly target: ModelRef; readonly explanation: RoutingExplanation } | undefined> {
-  const { ctx, options, parsedCandidates, supportedProviders, isExcluded, requirements, incumbent, trace, sessionID } = input
-  if (!options.quota.enabled) {
-    trace("v2 Auto candidates skipped", { sessionID, reason: "quota gating is disabled; unknown quota is not treated as unlimited" })
-    return
-  }
-
-  const quotaOptions = quotaOptionsOf(options)
-  let quotaDocument: unknown
-  try {
-    quotaDocument = await readQuotaExport(quotaOptions.path)
-  } catch (error) {
-    trace("v2 quota export unavailable", { sessionID, reason: error instanceof Error ? error.message : String(error) })
-    return
-  }
+): Promise<{ readonly target: ModelRef; readonly explanation: RoutingExplanation; readonly reservationID?: string } | undefined> {
+  const { ctx, options, parsedCandidates, supportedProviders, isExcluded, health, spending, requirements, incumbent, visitedModels, trace, sessionID } = input
 
   let models: readonly HostModelEntry[]
   try {
@@ -376,170 +602,267 @@ async function selectTarget(
     return
   }
 
-  const expandedRefs = expandCandidateRefs(parsedCandidates, options.discover, models, supportedProviders)
-  const catalogExclusions: Array<{ readonly ref: string; readonly reason: string; readonly quotaStatus: "unknown" }> = []
-  const catalogEntries: Array<{
-    readonly key: string
-    readonly ref: string
-    readonly candidateRef: ModelRef
-    readonly catalog: CatalogModel
-    readonly wireModelID?: string
-    readonly pinnedVariant?: string
-  }> = []
-
-  const seenKeys = new Set<string>()
-  for (const candidate of expandedRefs) {
-    const { providerID, id, variant } = candidate
-    const formatted = formatModelRef(candidate)
-    if (seenKeys.has(formatted)) continue
-    seenKeys.add(formatted)
-
-    if (isExcluded(providerID, id)) {
-      catalogExclusions.push({ ref: formatted, reason: "excluded by configuration", quotaStatus: "unknown" })
-      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "excluded by configuration" })
-      continue
+  const quotaOptions = quotaOptionsOf(options)
+  let quotaDocument: unknown
+  let quotaError: string | undefined
+  if (!options.quota.enabled) {
+    quotaError = "quota gating is disabled; unknown quota is not treated as unlimited"
+    trace("v2 Auto candidates skipped", { sessionID, reason: quotaError })
+  } else {
+    try {
+      quotaDocument = await readQuotaExport(quotaOptions.path)
+    } catch (error) {
+      quotaError = error instanceof Error ? error.message : String(error)
+      trace("v2 quota export unavailable", { sessionID, reason: quotaError })
     }
-
-    const hostModel = models.find((entry) => entry.providerID === providerID && entry.id === id)
-    if (!hostModel?.enabled || (hostModel.type && hostModel.type !== "chat") || hostModel.status === "deprecated") {
-      catalogExclusions.push({ ref: formatted, reason: "not enabled in the chat model catalog", quotaStatus: "unknown" })
-      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "not enabled in the chat model catalog" })
-      continue
-    }
-
-    const variants = hostModel.variants ?? []
-    if (variant && !variants.some((entry) => entry.id === variant)) {
-      catalogExclusions.push({ ref: formatted, reason: "configured reasoning variant is unavailable", quotaStatus: "unknown" })
-      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "configured reasoning variant is unavailable" })
-      continue
-    }
-
-    if (providerID === ACP_PROVIDER_ID && hostModel.package !== ACP_PACKAGE) {
-      catalogExclusions.push({ ref: formatted, reason: "not registered by the official Antigravity ACP bridge", quotaStatus: "unknown" })
-      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "not registered by the official Antigravity ACP bridge" })
-      continue
-    }
-
-    const mapped = toLiveCatalogModel(hostModel, variant)
-    if (!mapped) {
-      catalogExclusions.push({ ref: formatted, reason: "invalid context limit in host catalog", quotaStatus: "unknown" })
-      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "invalid context limit in host catalog" })
-      continue
-    }
-
-    const baseRef = `${providerID}/${id}`
-    const uniqueRef = variant && expandedRefs.some((other) => other !== candidate && other.providerID === providerID && other.id === id)
-      ? formatted
-      : baseRef
-
-    catalogEntries.push({
-      key: formatted,
-      ref: uniqueRef,
-      candidateRef: { providerID, id },
-      catalog: mapped,
-      ...(hostModel.modelID && hostModel.modelID !== id ? { wireModelID: hostModel.modelID } : {}),
-      ...(variant ? { pinnedVariant: variant } : {}),
-    })
-  }
-
-  if (catalogEntries.length === 0) return
-
-  const ledger = createExportQuotaLedger(
-    quotaDocument,
-    catalogEntries.map((entry) => entry.candidateRef),
-    quotaOptions,
-  )
-
-  const quotaSnapshots: Record<string, ModelQuotaSnapshot> = {}
-  const quotaSafeEntries: typeof catalogEntries = []
-  const quotaFailedEntries: typeof catalogEntries = []
-  for (const entry of catalogEntries) {
-    const snapshot = ledger.snapshotFor(entry.candidateRef)
-    quotaSnapshots[entry.candidateRef.providerID + "/" + entry.candidateRef.id] = snapshot
-    traceQuotaDecision(trace, sessionID, entry.candidateRef, snapshot)
-    if (snapshot.status === "available" || snapshot.status === "unrestricted") {
-      quotaSafeEntries.push(entry)
-    } else {
-      quotaFailedEntries.push(entry)
-    }
-  }
-
-  const checkedConnections = new Map<string, boolean>()
-  const connectedEntries: typeof catalogEntries = []
-  for (const entry of quotaSafeEntries) {
-    const { providerID } = entry.candidateRef
-    if (providerID !== ACP_PROVIDER_ID) {
-      if (!checkedConnections.has(providerID)) {
-        const connection = await ctx.integration.connection.active(providerID).catch(() => undefined)
-        checkedConnections.set(providerID, connection?.type === "credential" && connection.method === "oauth" && !connection.status)
-      }
-      if (!checkedConnections.get(providerID)) {
-        catalogExclusions.push({ ref: entry.ref, reason: "provider has no active OAuth connection", quotaStatus: "unknown" })
-        trace("v2 Auto candidate skipped", { sessionID, model: entry.ref, reason: "provider has no active OAuth connection" })
-        continue
-      }
-    }
-    connectedEntries.push(entry)
-  }
-
-  const wireModelIDs: Record<string, string> = {}
-  const pinnedVariants: Record<string, string> = {}
-  for (const entry of connectedEntries) {
-    if (entry.wireModelID) wireModelIDs[`${entry.catalog.providerID}/${entry.catalog.modelID}`] = entry.wireModelID
-    if (entry.pinnedVariant) pinnedVariants[entry.key] = entry.pinnedVariant
   }
 
   const reference = await input.loadReference().catch(() => ({ byModel: new Map(), byFamily: new Map() }))
-  const resolveProfile = profileResolver({
-    reference,
-    speed: input.speed,
-    now: Date.now,
-    overrides: options.profiles,
-    wireModelIDs,
-  })
+  const exclusions: Array<{ readonly ref: string; readonly reason: string; readonly quotaStatus: "unknown" }> = []
 
-  const buildRoutable = (entries: typeof catalogEntries): RoutableModel[] =>
-    entries.map((entry) => {
-      const poolID = ledger.poolIDFor(entry.candidateRef)
-      const snapshot = quotaSnapshots[`${entry.candidateRef.providerID}/${entry.candidateRef.id}`]
-      return {
-        key: entry.key,
-        ref: entry.ref,
-        catalog: entry.catalog,
-        route: {
-          id: snapshot?.exportProviderID ?? entry.candidateRef.providerID,
-          label: snapshot?.exportProviderID ?? entry.candidateRef.providerID,
-          poolID,
-          providerIDs: [entry.candidateRef.providerID],
-          usageEntryIDs: [],
-          connection: { requireOAuth: entry.candidateRef.providerID !== ACP_PROVIDER_ID },
-        },
-        profile: resolveProfile(entry.catalog),
+  // --- Tier 1: Subscription models ---
+  if (quotaDocument !== undefined && (parsedCandidates.length > 0 || options.discover)) {
+    const expandedRefs = expandCandidateRefs(parsedCandidates, options.discover, models, supportedProviders)
+    const { entries: catalogEntries, exclusions: catExcl } = filterCatalogEntries(expandedRefs, models, isExcluded, trace, sessionID)
+    exclusions.push(...catExcl)
+
+    if (catalogEntries.length > 0) {
+      const ledger = createExportQuotaLedger(
+        quotaDocument,
+        catalogEntries.map((entry) => entry.candidateRef),
+        quotaOptions,
+      )
+
+      const quotaSnapshots: Record<string, ModelQuotaSnapshot> = {}
+      const quotaSafeEntries: CatalogEntry[] = []
+      const quotaFailedEntries: CatalogEntry[] = []
+      for (const entry of catalogEntries) {
+        const snapshot = ledger.snapshotFor(entry.candidateRef)
+        quotaSnapshots[`${entry.candidateRef.providerID}/${entry.candidateRef.id}`] = snapshot
+        traceQuotaDecision(trace, sessionID, entry.candidateRef, snapshot)
+        if (snapshot.status === "available" || snapshot.status === "unrestricted") {
+          quotaSafeEntries.push(entry)
+        } else {
+          quotaFailedEntries.push(entry)
+        }
       }
+
+      const checkedConnections = new Map<string, boolean>()
+      const eligibleEntries: CatalogEntry[] = []
+      for (const entry of quotaSafeEntries) {
+        const { providerID, id } = entry.candidateRef
+        const baseRef = `${providerID}/${id}`
+        if (visitedModels?.has(baseRef)) {
+          exclusions.push({ ref: entry.ref, reason: "already failed during this turn", quotaStatus: "unknown" })
+          continue
+        }
+        const poolID = ledger.poolIDFor(entry.candidateRef)
+        const cooldown = health.isTargetCoolingDown({ providerID, id, poolID })
+        if (cooldown.coolingDown) {
+          exclusions.push({ ref: entry.ref, reason: `${cooldown.scope} cooldown (${cooldown.reason ?? "recent failure"})`, quotaStatus: "unknown" })
+          continue
+        }
+        if (providerID !== ACP_PROVIDER_ID) {
+          if (!checkedConnections.has(providerID)) {
+            const connection = await ctx.integration.connection.active(providerID).catch(() => undefined)
+            checkedConnections.set(providerID, connection?.type === "credential" && connection.method === "oauth" && !connection.status)
+          }
+          if (!checkedConnections.get(providerID)) {
+            exclusions.push({ ref: entry.ref, reason: "provider has no active OAuth connection", quotaStatus: "unknown" })
+            trace("v2 Auto candidate skipped", { sessionID, model: entry.ref, reason: "provider has no active OAuth connection" })
+            continue
+          }
+        }
+        eligibleEntries.push(entry)
+      }
+
+      const { wireModelIDs, pinnedVariants } = metadataMaps(eligibleEntries)
+      const resolveProfile = profileResolver({
+        reference,
+        speed: input.speed,
+        now: Date.now,
+        overrides: options.profiles,
+        wireModelIDs,
+      })
+      const buildRoutable = (entries: readonly CatalogEntry[]): RoutableModel[] =>
+        entries.map((entry) => {
+          const poolID = ledger.poolIDFor(entry.candidateRef)
+          const snapshot = quotaSnapshots[`${entry.candidateRef.providerID}/${entry.candidateRef.id}`]
+          return {
+            key: entry.key,
+            ref: entry.ref,
+            catalog: entry.catalog,
+            route: {
+              id: snapshot?.exportProviderID ?? entry.candidateRef.providerID,
+              label: snapshot?.exportProviderID ?? entry.candidateRef.providerID,
+              poolID,
+              providerIDs: [entry.candidateRef.providerID],
+              usageEntryIDs: [],
+              connection: { requireOAuth: entry.candidateRef.providerID !== ACP_PROVIDER_ID },
+            },
+            profile: resolveProfile(entry.catalog),
+          }
+        })
+
+      const allCandidates = [...buildRoutable(eligibleEntries), ...buildRoutable(quotaFailedEntries)]
+      if (allCandidates.length > 0) {
+        const selectOverrides: SelectOptionOverrides = {
+          safetyMargin: options.safetyMargin,
+          thresholds: options.thresholds,
+          strictQuota: true,
+          quotaSnapshots,
+          ...(incumbent ? { incumbent } : {}),
+          stickiness: options.stickiness,
+          scoring: options.scoring,
+          pinnedVariants,
+        }
+        const decision = selectWithFloorRelaxation(requirements, allCandidates, ledger, selectOverrides)
+        const explanation = augmentExclusions(buildRoutingExplanation(decision, requirements), exclusions)
+        if (decision.selected) {
+          return {
+            target: {
+              providerID: decision.selected.catalog.providerID,
+              id: decision.selected.catalog.modelID,
+              ...(decision.variant ? { variant: decision.variant } : {}),
+            },
+            explanation,
+          }
+        }
+        for (const excl of explanation.exclusions) {
+          exclusions.push({ ref: excl.ref, reason: excl.reason, quotaStatus: "unknown" })
+        }
+      }
+    }
+  }
+
+  // --- Tier 2 & Tier 3: Optional fallback (free first, then strictly opt-in OpenRouter) ---
+  const fallback = discoverFallbackCandidates(models, options.fallback, isExcluded)
+
+  if (options.fallback.free.enabled && fallback.free.length > 0) {
+    const freeResult = await selectFallbackTier({
+      ctx,
+      options,
+      candidates: fallback.free,
+      models,
+      isExcluded,
+      reference,
+      speed: input.speed,
+      health,
+      requirements,
+      ...(incumbent ? { incumbent } : {}),
+      ...(visitedModels ? { visitedModels } : {}),
+      exclusions,
+      trace,
+      sessionID,
     })
+    if (freeResult) return freeResult
+  }
 
-  // Include quota-rejected entries in selectModel so they appear in structured exclusions.
-  const allCandidates = [...buildRoutable(connectedEntries), ...buildRoutable(quotaFailedEntries)]
-  if (allCandidates.length === 0) return
+  if (options.fallback.openrouter.enabled && fallback.openrouter.length > 0) {
+    if (!options.spending.enabled) {
+      const reason = "OpenRouter paid fallback skipped: routing.models.spending.enabled is false"
+      trace("v2 Auto OpenRouter blocked", { sessionID, reason })
+      exclusions.push({ ref: "openrouter/*", reason, quotaStatus: "unknown" })
+      return
+    }
+    const openrouterResult = await selectOpenRouterTier({
+      ctx,
+      options,
+      candidates: fallback.openrouter,
+      models,
+      isExcluded,
+      reference,
+      speed: input.speed,
+      health,
+      spending,
+      quotaDocument,
+      requirements,
+      ...(incumbent ? { incumbent } : {}),
+      ...(visitedModels ? { visitedModels } : {}),
+      exclusions,
+      trace,
+      sessionID,
+    })
+    if (openrouterResult) return openrouterResult
+  }
 
-  const selectOverrides: SelectOptionOverrides = {
+  trace("v2 Auto no eligible candidate", { sessionID, exclusions })
+  return
+}
+
+async function selectFallbackTier(input: {
+  readonly ctx: Plugin.Context
+  readonly options: ModelOptions
+  readonly candidates: readonly FallbackCandidate[]
+  readonly models: readonly HostModelEntry[]
+  readonly isExcluded: ReturnType<typeof compileExclusions>
+  readonly reference: Awaited<ReturnType<ReturnType<typeof createReferenceLoader>>>
+  readonly speed: ReturnType<typeof createSpeedTracker>
+  readonly health: ProviderHealth
+  readonly requirements: TaskRequirements
+  readonly incumbent?: ModelRef
+  readonly visitedModels?: ReadonlySet<string>
+  readonly exclusions: Array<{ readonly ref: string; readonly reason: string; readonly quotaStatus: "unknown" }>
+  readonly trace: Trace
+  readonly sessionID: string
+}): Promise<{ readonly target: ModelRef; readonly explanation: RoutingExplanation } | undefined> {
+  const { ctx, options, candidates, models, isExcluded, reference, speed, health, requirements, incumbent, visitedModels, exclusions, trace, sessionID } = input
+  const { entries } = filterCatalogEntries(candidates.map((c) => c.ref), models, isExcluded, trace, sessionID)
+  const healthy: CatalogEntry[] = []
+  const checkedConnections = new Map<string, boolean>()
+
+  for (const entry of entries) {
+    const { providerID, id } = entry.candidateRef
+    const baseRef = `${providerID}/${id}`
+    if (visitedModels?.has(baseRef)) {
+      exclusions.push({ ref: entry.ref, reason: "already failed during this turn", quotaStatus: "unknown" })
+      continue
+    }
+    const cooldown = health.isTargetCoolingDown({ providerID, id, poolID: providerID })
+    if (cooldown.coolingDown) {
+      exclusions.push({ ref: entry.ref, reason: `${cooldown.scope} cooldown (${cooldown.reason ?? "recent failure"})`, quotaStatus: "unknown" })
+      continue
+    }
+    if (providerID === "openrouter") {
+      if (!checkedConnections.has(providerID)) {
+        checkedConnections.set(providerID, await hasUsableProviderConnection(ctx, providerID))
+      }
+      if (!checkedConnections.get(providerID)) {
+        exclusions.push({ ref: entry.ref, reason: "openrouter has no active connection", quotaStatus: "unknown" })
+        continue
+      }
+    }
+    healthy.push(entry)
+  }
+
+  if (healthy.length === 0) return
+  const { wireModelIDs } = metadataMaps(healthy)
+  const resolveProfile = profileResolver({ reference, speed, now: Date.now, overrides: options.profiles, wireModelIDs })
+  const routable: RoutableModel[] = healthy.map((entry) => ({
+    key: entry.key,
+    ref: entry.ref,
+    catalog: entry.catalog,
+    route: {
+      id: `fallback:free:${entry.candidateRef.providerID}`,
+      label: `Free (${entry.candidateRef.providerID})`,
+      poolID: `fallback:free:${entry.candidateRef.providerID}`,
+      providerIDs: [entry.candidateRef.providerID],
+      usageEntryIDs: [],
+      connection: { requireOAuth: false },
+    },
+    profile: resolveProfile(entry.catalog),
+  }))
+
+  const decision = selectWithFloorRelaxation(requirements, routable, EMPTY_LEDGER, {
     safetyMargin: options.safetyMargin,
     thresholds: options.thresholds,
-    strictQuota: true,
-    quotaSnapshots,
+    strictQuota: false,
     ...(incumbent ? { incumbent } : {}),
     stickiness: options.stickiness,
     scoring: options.scoring,
-    pinnedVariants,
-  }
-
-  const decision = selectWithFloorRelaxation(requirements, allCandidates, ledger, selectOverrides)
-  const explanation = augmentExclusions(buildRoutingExplanation(decision, requirements), catalogExclusions)
-  if (!decision.selected) {
-    trace("v2 Auto no eligible candidate", { sessionID, explanation })
-    return
-  }
-
+  })
+  const explanation = augmentExclusions(buildRoutingExplanation(decision, requirements), exclusions)
+  if (!decision.selected) return
   return {
     target: {
       providerID: decision.selected.catalog.providerID,
@@ -550,10 +873,209 @@ async function selectTarget(
   }
 }
 
+async function selectOpenRouterTier(input: {
+  readonly ctx: Plugin.Context
+  readonly options: ModelOptions
+  readonly candidates: readonly FallbackCandidate[]
+  readonly models: readonly HostModelEntry[]
+  readonly isExcluded: ReturnType<typeof compileExclusions>
+  readonly reference: Awaited<ReturnType<ReturnType<typeof createReferenceLoader>>>
+  readonly speed: ReturnType<typeof createSpeedTracker>
+  readonly health: ProviderHealth
+  readonly spending: SpendingController
+  readonly quotaDocument: unknown
+  readonly requirements: TaskRequirements
+  readonly incumbent?: ModelRef
+  readonly visitedModels?: ReadonlySet<string>
+  readonly exclusions: Array<{ readonly ref: string; readonly reason: string; readonly quotaStatus: "unknown" }>
+  readonly trace: Trace
+  readonly sessionID: string
+}): Promise<{ readonly target: ModelRef; readonly explanation: RoutingExplanation; readonly reservationID: string } | undefined> {
+  const { ctx, options, candidates, models, isExcluded, reference, speed, health, spending, quotaDocument, requirements, incumbent, visitedModels, exclusions, trace, sessionID } = input
+  if (!(await hasUsableProviderConnection(ctx, "openrouter"))) {
+    exclusions.push({ ref: "openrouter/*", reason: "openrouter has no active connection", quotaStatus: "unknown" })
+    return
+  }
+
+  const autoSet = new Set(candidates.filter((c) => c.isOpenRouterAuto).map((c) => formatModelRef(c.ref)))
+  const { entries } = filterCatalogEntries(candidates.map((c) => c.ref), models, isExcluded, trace, sessionID)
+  const healthy = entries.filter((entry) => {
+    const baseRef = `${entry.candidateRef.providerID}/${entry.candidateRef.id}`
+    if (visitedModels?.has(baseRef)) {
+      exclusions.push({ ref: entry.ref, reason: "already failed during this turn", quotaStatus: "unknown" })
+      return false
+    }
+    const cooldown = health.isTargetCoolingDown({ providerID: entry.candidateRef.providerID, id: entry.candidateRef.id, poolID: "openrouter" })
+    if (cooldown.coolingDown) {
+      exclusions.push({ ref: entry.ref, reason: `${cooldown.scope} cooldown (${cooldown.reason ?? "recent failure"})`, quotaStatus: "unknown" })
+      return false
+    }
+    return true
+  })
+
+  if (healthy.length === 0) return
+  const { wireModelIDs } = metadataMaps(healthy)
+  const resolveProfile = profileResolver({ reference, speed, now: Date.now, overrides: options.profiles, wireModelIDs })
+  const remaining = new Set(healthy.map((entry) => entry.key))
+
+  while (remaining.size > 0) {
+    const currentEntries = healthy.filter((entry) => remaining.has(entry.key))
+    const routable: RoutableModel[] = currentEntries.map((entry) => ({
+      key: entry.key,
+      ref: entry.ref,
+      catalog: entry.catalog,
+      route: {
+        id: "openrouter",
+        label: "OpenRouter (Metered)",
+        poolID: "openrouter",
+        providerIDs: ["openrouter"],
+        usageEntryIDs: [],
+        connection: { requireOAuth: false },
+      },
+      profile: resolveProfile(entry.catalog),
+    }))
+
+    const decision = selectWithFloorRelaxation(requirements, routable, EMPTY_LEDGER, {
+      safetyMargin: options.safetyMargin,
+      thresholds: options.thresholds,
+      strictQuota: false,
+      ...(incumbent ? { incumbent } : {}),
+      stickiness: options.stickiness,
+      scoring: options.scoring,
+    })
+    if (!decision.selected) return
+
+    const chosen = decision.selected
+    const costInfo = estimateFallbackRequestCostUsd(
+      chosen.catalog,
+      chosen.profile,
+      requirements,
+      options.spending,
+      autoSet.has(chosen.ref),
+    )
+    const check = await spending.checkAndReserve({
+      sessionID,
+      ref: chosen.ref,
+      estimatedRequestUsd: costInfo.estimatedUsd,
+      pricingComplete: costInfo.pricingComplete,
+      rawExport: quotaDocument,
+    })
+
+    if (!check.allowed || !check.reservationID) {
+      exclusions.push({ ref: chosen.ref, reason: `spending control blocked: ${check.reason}`, quotaStatus: "unknown" })
+      trace("v2 Auto spending blocked candidate", { sessionID, model: chosen.ref, check })
+      remaining.delete(chosen.key)
+      continue
+    }
+
+    const explanation = augmentExclusions(buildRoutingExplanation(decision, requirements), exclusions)
+    return {
+      target: {
+        providerID: chosen.catalog.providerID,
+        id: chosen.catalog.modelID,
+        ...(decision.variant ? { variant: decision.variant } : {}),
+      },
+      explanation,
+      reservationID: check.reservationID,
+    }
+  }
+  return
+}
+
+async function hasUsableProviderConnection(ctx: Plugin.Context, providerID: string): Promise<boolean> {
+  const connection = await ctx.integration.connection.active(providerID).catch(() => undefined)
+  if (!connection || typeof connection !== "object") return false
+  const record = connection as { type?: unknown; status?: unknown }
+  return (record.type === "credential" || record.type === "env") && !record.status
+}
+
+function filterCatalogEntries(
+  expandedRefs: readonly ModelRef[],
+  models: readonly HostModelEntry[],
+  isExcluded: ReturnType<typeof compileExclusions>,
+  trace: Trace,
+  sessionID: string,
+): {
+  readonly entries: CatalogEntry[]
+  readonly exclusions: Array<{ readonly ref: string; readonly reason: string; readonly quotaStatus: "unknown" }>
+} {
+  const exclusions: Array<{ readonly ref: string; readonly reason: string; readonly quotaStatus: "unknown" }> = []
+  const entries: CatalogEntry[] = []
+  const seenKeys = new Set<string>()
+
+  for (const candidate of expandedRefs) {
+    const { providerID, id, variant } = candidate
+    const formatted = formatModelRef(candidate)
+    if (seenKeys.has(formatted)) continue
+    seenKeys.add(formatted)
+
+    if (isExcluded(providerID, id)) {
+      exclusions.push({ ref: formatted, reason: "excluded by configuration", quotaStatus: "unknown" })
+      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "excluded by configuration" })
+      continue
+    }
+
+    const hostModel = models.find((entry) => entry.providerID === providerID && entry.id === id)
+    if (!hostModel?.enabled || (hostModel.type && hostModel.type !== "chat") || hostModel.status === "deprecated") {
+      exclusions.push({ ref: formatted, reason: "not enabled in the chat model catalog", quotaStatus: "unknown" })
+      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "not enabled in the chat model catalog" })
+      continue
+    }
+
+    const variants = hostModel.variants ?? []
+    if (variant && !variants.some((entry) => entry.id === variant)) {
+      exclusions.push({ ref: formatted, reason: "configured reasoning variant is unavailable", quotaStatus: "unknown" })
+      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "configured reasoning variant is unavailable" })
+      continue
+    }
+
+    if (providerID === ACP_PROVIDER_ID && hostModel.package !== ACP_PACKAGE) {
+      exclusions.push({ ref: formatted, reason: "not registered by the official Antigravity ACP bridge", quotaStatus: "unknown" })
+      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "not registered by the official Antigravity ACP bridge" })
+      continue
+    }
+
+    const mapped = toLiveCatalogModel(hostModel, variant)
+    if (!mapped) {
+      exclusions.push({ ref: formatted, reason: "invalid context limit in host catalog", quotaStatus: "unknown" })
+      trace("v2 Auto candidate skipped", { sessionID, model: formatted, reason: "invalid context limit in host catalog" })
+      continue
+    }
+
+    const baseRef = `${providerID}/${id}`
+    const uniqueRef = variant && expandedRefs.some((other) => other !== candidate && other.providerID === providerID && other.id === id)
+      ? formatted
+      : baseRef
+
+    entries.push({
+      key: formatted,
+      ref: uniqueRef,
+      candidateRef: { providerID, id },
+      catalog: mapped,
+      ...(hostModel.modelID && hostModel.modelID !== id ? { wireModelID: hostModel.modelID } : {}),
+      ...(variant ? { pinnedVariant: variant } : {}),
+    })
+  }
+  return { entries, exclusions }
+}
+
+function metadataMaps(entries: readonly CatalogEntry[]): {
+  readonly wireModelIDs: Record<string, string>
+  readonly pinnedVariants: Record<string, string>
+} {
+  const wireModelIDs: Record<string, string> = {}
+  const pinnedVariants: Record<string, string> = {}
+  for (const entry of entries) {
+    if (entry.wireModelID) wireModelIDs[`${entry.catalog.providerID}/${entry.catalog.modelID}`] = entry.wireModelID
+    if (entry.pinnedVariant) pinnedVariants[entry.key] = entry.pinnedVariant
+  }
+  return { wireModelIDs, pinnedVariants }
+}
+
 function selectWithFloorRelaxation(
   requirements: TaskRequirements,
   models: readonly RoutableModel[],
-  ledger: ReturnType<typeof createExportQuotaLedger>,
+  ledger: QuotaLedger,
   overrides: SelectOptionOverrides,
 ): RoutingDecision {
   const initial = selectModel({ requirements, models, ledger }, overrides)
@@ -735,7 +1257,7 @@ function readRoute(value: unknown): PersistedRouteState | undefined {
   const model = value.model
   if (!model || typeof model !== "object" || !("providerID" in model) || !("id" in model)) return
   if (typeof model.providerID !== "string" || typeof model.id !== "string" || !model.id) return
-  if (DISALLOWED_PROVIDERS.has(model.providerID)) return
+  if (model.providerID === VIRTUAL_PROVIDER_ID) return
   const variant = "variant" in model ? model.variant : undefined
   if (variant !== undefined && typeof variant !== "string") return
   const lastDecision = "lastDecision" in value && value.lastDecision && typeof value.lastDecision === "object"

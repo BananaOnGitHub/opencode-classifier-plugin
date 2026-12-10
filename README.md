@@ -82,10 +82,44 @@ snapshots are not unlimited. `routing.models.quota.enabled: false` fails closed
 for Auto rather than bypassing quota checks. Codex/ChatGPT usage is never
 assumed to match exactly.
 
-Auto has no cross-provider retries after inference starts. Permission
-automation, agent routing and context filtering are off by default on V2. To
-use one of those legacy features, set `decision.enabled: true` and explicitly
-enable that feature. Auto can be disabled independently with
+### Fallback routing, failover, and spending controls
+
+Auto always prefers eligible subscription models first. Optional fallback tiers
+are disabled by default and never enabled implicitly when subscription quota is
+unavailable:
+
+- **Free fallback (`routing.models.fallback.free.enabled: true`)**: Discovers
+  genuinely free models from the live catalog (OpenRouter `:free` tiers, native
+  `opencode`/`opencode-zen` models with explicit zero-cost pricing or `-free`
+  suffix, active `experimental.promotion.factor === 0` windows, or explicit
+  `fallback.free.models` entries). Empty `cost: []` arrays or unverified zero
+  prices on paid providers are never assumed to be free.
+- **OpenRouter metered fallback (`routing.models.fallback.openrouter.enabled: true`)**:
+  Strictly opt-in and supports explicit OpenRouter models as well as OpenRouter's
+  native router (`openrouter/auto` when `allowAutoRouter: true`). Paid OpenRouter
+  fallback fails closed unless `routing.models.spending.enabled: true` with a
+  positive `maxSpendUsd` budget.
+- **Spending controls (`routing.models.spending`)**: Combines local cumulative
+  spend accounting, per-session in-flight reservations, and OpenRouter's
+  allowance row from `quota-export.json` (`providers.openrouter`), failing closed
+  when external allowance data is stale, errored, or missing (when
+  `requireExportAllowance: true`). Paid models with incomplete pricing (such as
+  `openrouter/auto`) reserve `conservativeUnpricedUsd`. **Note:** Plugin
+  spending controls are locally estimated guardrails based on token forecasts
+  and cached export snapshots—they do not replace provider-enforced hard caps
+  (such as an OpenRouter API key credit limit configured in OpenRouter).
+- **Bounded failover & cooldowns (`routing.models.failover`)**: On `retry` hooks
+  for Auto-routed models, classifies errors (`quota_exhausted`, `rate_limit`,
+  `auth`, `network`, `invalid_request`, `aborted`), applies scoped cooldowns
+  (shared quota pool, provider, or model) honoring provider `retryAfterMs` /
+  reset timestamps, excludes already-visited models, bounds retries per turn
+  (`maxRetries: 2`), and refuses blind replay if the current turn already
+  executed tool calls or emitted substantial partial output. Manual model
+  selections are never intercepted.
+
+Permission automation, agent routing and context filtering are off by default on
+V2. To use one of those legacy features, set `decision.enabled: true` and
+explicitly enable that feature. Auto can be disabled independently with
 `routing.models.enabled: false`.
 
 ## Legacy Jev routing for OpenCode 1.18

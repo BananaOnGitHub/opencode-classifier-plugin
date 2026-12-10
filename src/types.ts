@@ -64,6 +64,59 @@ export interface ScoringWeightsOptions {
   speedFit?: number
 }
 
+export interface FreeFallbackOptions {
+  /** Allow fallback to genuinely free models when all subscriptions are unavailable/exhausted. */
+  enabled?: boolean
+  /** Optional provider allowlist for free fallback (defaults to OpenCode native & OpenRouter :free). */
+  providers?: string[]
+  /** Optional explicit free model refs (e.g. `provider/model`). */
+  models?: string[]
+}
+
+export interface OpenRouterFallbackOptions {
+  /** Strictly opt-in paid fallback through OpenRouter when subscriptions and free fallbacks are unavailable. */
+  enabled?: boolean
+  /** Explicit OpenRouter model IDs (e.g. `openrouter/auto` or `anthropic/claude-sonnet-4`). */
+  models?: string[]
+  /** Allow OpenRouter's native automatic router (`openrouter/auto`) when available. */
+  allowAutoRouter?: boolean
+}
+
+export interface FallbackOptions {
+  free?: FreeFallbackOptions
+  openrouter?: OpenRouterFallbackOptions
+}
+
+export interface FailoverOptions {
+  /** Enable bounded retry failover on V2 Auto sessions. */
+  enabled?: boolean
+  /** Maximum failover model switches per turn. */
+  maxRetries?: number
+  /** Cooldown seconds for model-scoped rate-limit/unavailable errors. */
+  modelCooldownSeconds?: number
+  /** Cooldown seconds for provider-scoped network/transient errors. */
+  providerCooldownSeconds?: number
+  /** Cooldown seconds when a shared quota pool reports exhaustion without a reset timestamp. */
+  quotaCooldownSeconds?: number
+  /** Cooldown seconds when a provider fails authentication. */
+  authCooldownSeconds?: number
+}
+
+export interface SpendingOptions {
+  /** Strictly opt-in spending controls for metered fallback (disabled by default). */
+  enabled?: boolean
+  /** User-configured maximum local cumulative budget in USD. */
+  maxSpendUsd?: number
+  /** Maximum estimated cost per single request in USD. */
+  maxRequestUsd?: number
+  /** Conservative USD reservation when a paid model (such as openrouter/auto) has incomplete pricing. */
+  conservativeUnpricedUsd?: number
+  /** Require a fresh OpenRouter allowance row in quota-export.json before allowing paid spend. */
+  requireExportAllowance?: boolean
+  /** Maximum age of external OpenRouter export data before failing closed. */
+  staleAfterSeconds?: number
+}
+
 /**
  * V2 Auto routing uses live catalog discovery and/or an ordered candidate list.
  * V1 retains the legacy subscription discovery and quota settings.
@@ -83,6 +136,12 @@ export interface ModelRoutingOptions {
   stickiness?: StickinessOptions
   /** Optional scoring weight overrides. */
   scoring?: ScoringWeightsOptions
+  /** Optional free & metered fallback configuration (disabled by default). */
+  fallback?: FallbackOptions
+  /** Bounded retry failover and cooldown configuration. */
+  failover?: FailoverOptions
+  /** Conservative spending limits for paid fallback (disabled by default). */
+  spending?: SpendingOptions
   /** Share of a quota window the router refuses to spend. */
   safetyMargin?: number
   /**
@@ -240,6 +299,12 @@ export interface ResolvedOptions {
       profiles: Record<string, ModelProfileOverride>
       stickiness: Required<StickinessOptions>
       scoring: Required<ScoringWeightsOptions>
+      fallback: {
+        free: Required<FreeFallbackOptions>
+        openrouter: Required<OpenRouterFallbackOptions>
+      }
+      failover: Required<FailoverOptions>
+      spending: Required<SpendingOptions>
       safetyMargin: number
       exclude: string[]
       providerPools: Record<string, string>

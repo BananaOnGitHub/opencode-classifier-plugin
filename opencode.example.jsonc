@@ -34,6 +34,23 @@
               "reserves": { "openai": 0.25 }
               // "exportPath": "~/.cache/opencode/quota-export.json",
               // "providers": { "my-agy-provider": "google-agy" }
+            },
+            "failover": {
+              "enabled": true,
+              "maxRetries": 2
+            },
+            // Optional fallback tiers (both disabled by default):
+            "fallback": {
+              "free": { "enabled": false },
+              "openrouter": { "enabled": false, "allowAutoRouter": true }
+            },
+            // Spending limits for paid fallback (disabled by default; local best-effort alongside provider key caps):
+            "spending": {
+              "enabled": false,
+              "maxSpendUsd": 0,
+              "maxRequestUsd": 1.0,
+              "conservativeUnpricedUsd": 0.5,
+              "requireExportAllowance": true
             }
           }
         }

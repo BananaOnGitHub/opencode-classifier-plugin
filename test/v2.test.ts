@@ -236,7 +236,7 @@ test("Auto runs alone, makes no classifier requests, and leaves the prompt untou
   assert.equal(plugin.providers[0].info.settings, undefined)
   assert.equal(plugin.providers[0].models[0].name, "Auto")
   assert.equal(plugin.providers[0].models[0].id, AUTO.id)
-  assert.deepEqual([...plugin.hooks.keys()], ["prompt"])
+  assert.deepEqual([...plugin.hooks.keys()], ["prompt", "retry"])
   assert.deepEqual(plugin.permissionHooks, [])
   await plugin.prompt("Preserve this text")
   assert.deepEqual(mock.switches, [{ sessionID: "ses_1", model: OPENAI }])
